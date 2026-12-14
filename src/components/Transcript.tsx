@@ -113,7 +113,6 @@ export function Transcript({
       {messages.length === 0 && (
         <div class="empty">
           <p>直接输入，或输入 <code>/</code> 使用命令。</p>
-          <p class="muted">Phase 0 界面骨架：Pi 核心将在下一步接入。</p>
         </div>
       )}
       {messages.map((m) => (
