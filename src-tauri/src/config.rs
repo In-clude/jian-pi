@@ -124,12 +124,26 @@ fn resolve_data_dir() -> PathBuf {
     candidates.push(std::env::temp_dir().join("JianPi"));
 
     for candidate in candidates {
-        if fs::create_dir_all(&candidate).is_ok() {
+        if fs::create_dir_all(&candidate).is_ok() && is_writable(&candidate) {
             return candidate;
         }
         tracing::warn!("data dir is not writable, trying next: {}", candidate.display());
     }
     PathBuf::from(".")
+}
+
+/// `create_dir_all` succeeds on an existing directory even when the process may
+/// not write inside it, so probe with a real file: a sandboxed launch otherwise
+/// picks `%LOCALAPPDATA%\JianPi`, keeps it unwritable, and WebView2 aborts.
+pub fn is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".jianpi-write-probe");
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {

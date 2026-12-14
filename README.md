@@ -77,8 +77,9 @@ npm run tauri dev
 
 ## 绿色版
 
-直接运行 `release/jian-pi.exe`。首次启动会优先使用 `%LOCALAPPDATA%\JianPi`；如果该目录不可写，
-会自动在 exe 同目录创建 `JianPiData`（配置、会话、日志、WebView 缓存都在这里），不会静默退出。
+直接运行 `release/jian-pi.exe`。首次启动会优先使用 `%LOCALAPPDATA%\JianPi`；启动时会真的写一个
+探针文件确认目录可写（只看“目录存在”会误判），不可写就自动回退到 exe 同目录的 `JianPiData`
+（配置、会话、日志、WebView 缓存都在这里），不会静默退出。
 
 如果仍然打不开，请看 `%TEMP%\jianpi-startup.log`，或把 exe 放到有写权限的目录再试。
 
@@ -88,7 +89,8 @@ npm run tauri dev
 - 当前使用已安装的 Pi（`pi.cmd` / `pi.exe`）；自动下载运行时尚未实现。
 - `/voice`、`/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。
 - 在 DSH 的受控子进程中启动时，应用进程会被限制写入 `%LOCALAPPDATA%` 和 HKCU Run，此时会自动
-  回退到 exe 同目录的 `JianPiData`；从桌面/开始菜单正常启动不需要。
+  回退到 exe 同目录的 `JianPiData`；从桌面/开始菜单正常启动不需要。数据目录和 WebView 数据目录
+  都会先实测写入，避免把 WebView2 指到写不了的位置（那会白屏后闪退）。
 - 中文用户名下 WebView2 数据目录优先使用 8.3 短路径，其次 `C:\Users\Public\JianPi\WebView`，
   最后回退到数据目录。
 - 如果 Explorer/任务栏以管理员（High 完整性）运行，而简 Pi 以普通权限（Medium）运行，

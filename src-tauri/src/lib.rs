@@ -40,6 +40,13 @@ fn default_webview_dir(root: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// WebView2 aborts with a browser-process crash when its user data folder is not
+/// writable, which shows up as a white window followed by an exit. Never hand it
+/// a directory this process cannot actually write.
+fn prepare_webview_dir(dir: &std::path::Path) -> bool {
+    std::fs::create_dir_all(dir).is_ok() && config::is_writable(dir)
+}
+
 #[cfg(windows)]
 mod win_api {
     #[link(name = "user32")]
@@ -142,15 +149,18 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             let mut webview_dir = std::env::var("JIANPI_WEBVIEW_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or(default_webview);
-            if let Err(e) = std::fs::create_dir_all(&webview_dir) {
+            if !prepare_webview_dir(&webview_dir) {
                 tracing::warn!(
-                    "failed to create webview dir {}: {e}; falling back to the data dir",
+                    "webview dir {} is not writable; falling back to the data dir",
                     webview_dir.display()
                 );
                 webview_dir = root.join("webview");
-                if let Err(e) = std::fs::create_dir_all(&webview_dir) {
-                    tracing::error!("failed to create webview dir {}: {e}", webview_dir.display());
-                    return Err(e.into());
+                if !prepare_webview_dir(&webview_dir) {
+                    tracing::error!(
+                        "webview dir {} is not writable either",
+                        webview_dir.display()
+                    );
+                    return Err("WebView2 数据目录不可写".into());
                 }
             }
             tracing::info!("webview dir ready: {}", webview_dir.display());
