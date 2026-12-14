@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.data/
+.scratch/
+*.log
+npm-debug.log*
+release/*.exe
+**/JianPiData/

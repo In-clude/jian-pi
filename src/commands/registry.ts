@@ -1,0 +1,131 @@
+import type { CommandContext } from "../types";
+import { clearMessages } from "../store";
+
+export type CommandSource = "app" | "pi" | "extension" | "skill" | "template" | "cli";
+
+export interface CommandSpec {
+  name: string;
+  summary: string;
+  args?: string;
+  source: CommandSource;
+  run?: (ctx: CommandContext, args: string) => void | Promise<void>;
+}
+
+const appCommands: CommandSpec[] = [
+  {
+    name: "help",
+    summary: "列出所有可用命令",
+    args: "[command]",
+    source: "app",
+    run: (ctx) => {
+      const lines = allCommands()
+        .map((c) => `/${c.name}${c.args ? " " + c.args : ""} — ${c.summary}`)
+        .join("\n");
+      ctx.appendCard("命令", lines);
+    },
+  },
+  {
+    name: "clear",
+    summary: "清空当前对话显示（不删除 Pi 会话）",
+    source: "app",
+    run: () => clearMessages(),
+  },
+  {
+    name: "config",
+    summary: "查看当前应用配置",
+    source: "app",
+    run: (ctx) => ctx.appendCard("配置", "在对话中输入 /config 查看完整配置。"),
+  },
+  {
+    name: "set",
+    summary: "修改应用配置（点路径，如 ui.alwaysOnTop）",
+    args: "<key> <value>",
+    source: "app",
+  },
+  {
+    name: "doctor",
+    summary: "查看运行环境与核心状态",
+    source: "app",
+  },
+  {
+    name: "voice",
+    summary: "语音开关与设置（Phase 2）",
+    args: "[on|off|test|voice stella|tide]",
+    source: "app",
+    run: (ctx) => ctx.appendCard("语音", "语音将在 Phase 2 接入 DeepSeek 在线 ASR/TTS。"),
+  },
+  {
+    name: "browser",
+    summary: "独立自动化浏览器（Phase 3）",
+    args: "[launch|tabs|open <url>|stop|reset]",
+    source: "app",
+    run: (ctx) => ctx.appendCard("浏览器", "浏览器将在 Phase 3 接入独立 Edge 窗口。"),
+  },
+  {
+    name: "self",
+    summary: "自我改进提案与回滚（Phase 4）",
+    args: "[status|proposals|diff|apply|rollback]",
+    source: "app",
+    run: (ctx) => ctx.appendCard("自我改进", "将在 Phase 4 接入。"),
+  },
+  {
+    name: "agent",
+    summary: "子 Agent 管理（Phase 5）",
+    args: "[list|spawn|say|stop]",
+    source: "app",
+    run: (ctx) => ctx.appendCard("Agent", "将在 Phase 5 接入。"),
+  },
+  {
+    name: "quit",
+    summary: "退出应用",
+    source: "app",
+    run: (ctx) => ctx.quit(),
+  },
+];
+
+const phase1Commands: CommandSpec[] = [
+  { name: "model", summary: "切换模型", args: "[name|next]", source: "pi" },
+  { name: "models", summary: "列出可用模型", args: "[search]", source: "pi" },
+  { name: "thinking", summary: "设置思考等级", args: "[off|low|medium|high|max]", source: "pi" },
+  { name: "new", summary: "新建会话", source: "pi" },
+  { name: "resume", summary: "切换会话", args: "[id]", source: "pi" },
+  { name: "compact", summary: "压缩上下文", source: "pi" },
+  { name: "abort", summary: "中止当前运行", source: "pi" },
+  { name: "steer", summary: "插话", args: "<text>", source: "pi" },
+  { name: "follow", summary: "追加后续指令", args: "<text>", source: "pi" },
+  { name: "bash", summary: "执行命令", args: "<cmd>", source: "pi" },
+  { name: "tools", summary: "查看/启停工具", args: "[on|off <name>]", source: "pi" },
+  { name: "commands", summary: "列出扩展/技能/模板命令", source: "pi" },
+  { name: "reload", summary: "重启 Pi 核心并重载资源", source: "pi" },
+  { name: "pkg", summary: "Pi 包管理", args: "[list|install|remove|update]", source: "cli" },
+  { name: "mcp", summary: "MCP 服务器管理", args: "[list|add|remove|login]", source: "cli" },
+  { name: "login", summary: "登录 provider", args: "<provider>", source: "cli" },
+  { name: "key", summary: "设置 API Key（掩码输入）", args: "<provider>", source: "app" },
+  { name: "autostart", summary: "开机自启开关", args: "[on|off]", source: "app" },
+];
+
+export function allCommands(): CommandSpec[] {
+  return [...appCommands, ...phase1Commands];
+}
+
+export function findCommand(name: string): CommandSpec | undefined {
+  return allCommands().find((c) => c.name === name.toLowerCase());
+}
+
+export function filterCommands(query: string): CommandSpec[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return allCommands();
+  return allCommands()
+    .map((c) => {
+      const name = c.name.toLowerCase();
+      let score = 0;
+      if (name === q) score = 100;
+      else if (name.startsWith(q)) score = 80;
+      else if (name.includes(q)) score = 60;
+      else if (c.summary.toLowerCase().includes(q)) score = 30;
+      return { c, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.c);
+}

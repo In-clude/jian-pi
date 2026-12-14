@@ -1,0 +1,282 @@
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager, State};
+
+use crate::config::{self, AppConfig};
+use crate::runtime::{locate, Runtime};
+use crate::secrets;
+
+type Rt<'a> = State<'a, Arc<Runtime>>;
+
+#[tauri::command]
+pub async fn get_bootstrap_state(rt: Rt<'_>, app: AppHandle) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    let root = config::data_dir();
+    let location = match locate(&cfg, &root).await {
+        Ok(loc) => json!({
+            "found": true,
+            "program": loc.program,
+            "display": loc.display,
+            "version": loc.version,
+        }),
+        Err(e) => json!({ "found": false, "error": e }),
+    };
+    Ok(json!({
+        "appVersion": app.package_info().version.to_string(),
+        "dataDir": root,
+        "config": cfg,
+        "pi": location,
+        "runtime": rt.snapshot().await,
+    }))
+}
+
+#[tauri::command]
+pub async fn agent_start(rt: Rt<'_>) -> Result<Value, String> {
+    rt.inner().clone().start().await
+}
+
+#[tauri::command]
+pub async fn agent_stop(rt: Rt<'_>) -> Result<Value, String> {
+    rt.stop().await
+}
+
+#[tauri::command]
+pub async fn agent_restart(rt: Rt<'_>) -> Result<Value, String> {
+    let runtime = rt.inner().clone();
+    runtime.stop().await?;
+    runtime.start().await
+}
+
+#[tauri::command]
+pub async fn agent_submit(rt: Rt<'_>, text: String, mode: Option<String>) -> Result<Value, String> {
+    rt.submit(&text, mode.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn agent_abort(rt: Rt<'_>) -> Result<Value, String> {
+    rt.abort().await
+}
+
+#[tauri::command]
+pub async fn agent_new_session(rt: Rt<'_>) -> Result<Value, String> {
+    rt.new_session().await
+}
+
+#[tauri::command]
+pub async fn agent_get_state(rt: Rt<'_>) -> Result<Value, String> {
+    rt.command(json!({"type":"get_state"}), std::time::Duration::from_secs(15))
+        .await
+}
+
+#[tauri::command]
+pub async fn agent_get_messages(rt: Rt<'_>) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"get_messages"}),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_set_model(
+    rt: Rt<'_>,
+    provider: String,
+    model_id: String,
+) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"set_model","provider":provider,"modelId":model_id}),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_get_models(rt: Rt<'_>) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"get_available_models"}),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_set_thinking(rt: Rt<'_>, level: String) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"set_thinking_level","level":level}),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_get_commands(rt: Rt<'_>) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"get_commands"}),
+        std::time::Duration::from_secs(15),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_bash(rt: Rt<'_>, command: String) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"bash","command":command}),
+        std::time::Duration::from_secs(300),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn agent_ui_send(rt: Rt<'_>, value: Value) -> Result<(), String> {
+    rt.send_raw(value).await
+}
+
+#[tauri::command]
+pub async fn agent_compact(rt: Rt<'_>) -> Result<Value, String> {
+    rt.command(
+        json!({"type":"compact"}),
+        std::time::Duration::from_secs(300),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn config_get(rt: Rt<'_>) -> Result<AppConfig, String> {
+    Ok(rt.config().await)
+}
+
+#[tauri::command]
+pub async fn config_set(app: AppHandle, rt: Rt<'_>, config: Value) -> Result<AppConfig, String> {
+    let cfg: AppConfig =
+        serde_json::from_value(config).map_err(|e| format!("配置格式错误：{e}"))?;
+    rt.replace_config(cfg.clone()).await?;
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(cfg.ui.always_on_top);
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+pub async fn secret_set(name: String, value: String) -> Result<(), String> {
+    secrets::set(&name, &value)
+}
+
+#[tauri::command]
+pub async fn secret_has(name: String) -> Result<bool, String> {
+    Ok(secrets::has(&name))
+}
+
+#[tauri::command]
+pub async fn secret_delete(name: String) -> Result<(), String> {
+    secrets::delete(&name)
+}
+
+#[tauri::command]
+pub async fn autostart_get(rt: Rt<'_>) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    Ok(json!({
+        "enabled": crate::autostart::is_enabled(),
+        "configured": cfg.system.autostart,
+    }))
+}
+
+#[tauri::command]
+pub async fn autostart_set(rt: Rt<'_>, enabled: bool) -> Result<Value, String> {
+    if enabled {
+        crate::autostart::enable()?;
+    } else {
+        crate::autostart::disable()?;
+    }
+    let mut cfg = rt.config().await;
+    cfg.system.autostart = enabled;
+    rt.replace_config(cfg).await?;
+    Ok(json!({ "enabled": crate::autostart::is_enabled(), "configured": enabled }))
+}
+
+#[tauri::command]
+pub fn tray_status() -> Value {
+    json!({
+        "available": crate::TRAY_READY.load(std::sync::atomic::Ordering::SeqCst),
+        "reason": crate::tray::reason(),
+        "appIntegrity": crate::integrity::current_rid().map(crate::integrity::label),
+        "shellIntegrity": crate::integrity::shell_rid().map(crate::integrity::label),
+    })
+}
+
+#[tauri::command]
+pub async fn app_minimize(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn app_hide(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        if crate::TRAY_READY.load(std::sync::atomic::Ordering::SeqCst) {
+            win.hide().map_err(|e| e.to_string())?;
+        } else {
+            win.minimize().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ui_set_scale(app: AppHandle, dpr: f64) -> Result<(), String> {
+    let dpr = if dpr.is_finite() { dpr.clamp(0.75, 4.0) } else { 1.0 };
+    if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if let Ok(hwnd) = win.hwnd() {
+            let w = (420.0 * dpr).round() as u32 + 13;
+            let h = (620.0 * dpr).round() as u32 + 8;
+            unsafe { crate::win_api::set_outer_size(hwnd.0 as isize, w, h) };
+        }
+        let _ = win.center();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pi_cli_run(
+    rt: Rt<'_>,
+    args: Vec<String>,
+    timeout_secs: Option<u64>,
+) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    let root = config::data_dir();
+    let loc = locate(&cfg, &root).await?;
+
+    let mut cmd = tokio::process::Command::new(&loc.program);
+    cmd.args(&loc.prefix_args)
+        .arg("--agent-dir")
+        .arg(root.join("agent"))
+        .args(&args)
+        .current_dir(cfg.resolve_workspace(&root))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(120));
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Ok(json!({
+            "code": out.status.code(),
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+        })),
+        Ok(Err(e)) => Err(format!("Pi 命令启动失败：{e}")),
+        Err(_) => Err("Pi 命令超时".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn app_quit(app: AppHandle, rt: Rt<'_>) -> Result<(), String> {
+    rt.stop().await.ok();
+    app.exit(0);
+    Ok(())
+}

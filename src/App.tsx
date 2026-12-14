@@ -1,0 +1,441 @@
+import { useCallback, useEffect, useState } from "preact/hooks";
+import { allCommands, findCommand, type CommandSpec } from "./commands/registry";
+import { parseSlashCommand, tokenizeArgs } from "./commands/parse";
+import { initAgent, disposeAgent, submitUserText, loadDynamicCommands } from "./agent";
+import {
+  appendSystem,
+  clearMessages,
+  dynamicCommands,
+  keyPrompt,
+  messages,
+  micEnabled,
+  orbState,
+} from "./store";
+import { call, isTauri } from "./ipc";
+import { ChatHeader } from "./components/ChatHeader";
+import { Composer } from "./components/Composer";
+import { KeyPrompt } from "./components/KeyPrompt";
+import { Transcript } from "./components/Transcript";
+
+type Json = Record<string, unknown>;
+
+function rec(value: unknown): Json | null {
+  return value !== null && typeof value === "object" ? (value as Json) : null;
+}
+
+function arr(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function text(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function pretty(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function truncate(value: string, max = 6000): string {
+  return value.length > max ? `${value.slice(0, max)}\n…（已截断）` : value;
+}
+
+export function App() {
+  const [micOn, setMicOn] = useState(false);
+
+  useEffect(() => {
+    void initAgent();
+    return () => disposeAgent();
+  }, []);
+
+  const toggleThinking = useCallback((messageId: string, index: number) => {
+    messages.value = messages.value.map((m) => {
+      if (m.id !== messageId) return m;
+      return {
+        ...m,
+        blocks: m.blocks.map((b, i) =>
+          i === index && b.kind === "thinking" ? { ...b, collapsed: !b.collapsed } : b,
+        ),
+      };
+    });
+  }, []);
+
+  const quit = useCallback(() => {
+    if (isTauri()) void call("app_quit").catch(() => undefined);
+    else window.close();
+  }, []);
+
+  async function listModels(search?: string): Promise<string> {
+    const data = rec(await call<unknown>("agent_get_models"));
+    const models = arr(data?.models);
+    const q = (search ?? "").toLowerCase();
+    const lines = models
+      .map((m) => rec(m))
+      .filter((m): m is Json => m !== null)
+      .map((m) => {
+        const provider = text(m.provider);
+        const id = text(m.id);
+        const name = text(m.name);
+        return { provider, id, name };
+      })
+      .filter((m) => !q || `${m.provider}/${m.id} ${m.name}`.toLowerCase().includes(q));
+    if (lines.length === 0) return "没有匹配的模型。";
+    return lines
+      .map((m, i) => `${i + 1}. ${m.provider}/${m.id}${m.name && m.name !== m.id ? ` — ${m.name}` : ""}`)
+      .join("\n");
+  }
+
+  async function switchModel(pattern: string): Promise<void> {
+    const data = rec(await call<unknown>("agent_get_models"));
+    const models = arr(data?.models)
+      .map((m) => rec(m))
+      .filter((m): m is Json => m !== null);
+    const q = pattern.toLowerCase();
+    const match = models.find((m) => {
+      const provider = text(m.provider).toLowerCase();
+      const id = text(m.id).toLowerCase();
+      const name = text(m.name).toLowerCase();
+      return `${provider}/${id}` === q || id === q || name === q || `${provider}/${id}`.includes(q) || id.includes(q);
+    });
+    if (!match) {
+      appendSystem(`未找到模型 “${pattern}”。用 /models 查看列表。`, "模型");
+      return;
+    }
+    const provider = text(match.provider);
+    const id = text(match.id);
+    await call("agent_set_model", { provider, modelId: id });
+    appendSystem(`已切换到 ${provider}/${id}`, "模型");
+  }
+
+  async function listDynamic(): Promise<void> {
+    await loadDynamicCommands();
+    const items = dynamicCommands.value;
+    if (items.length === 0) {
+      appendSystem("没有额外命令。", "命令");
+      return;
+    }
+    appendSystem(
+      items.map((c) => `/${c.name}${c.description ? ` — ${c.description}` : ""}`).join("\n"),
+      "扩展 / 技能 / 模板命令",
+    );
+  }
+
+  async function execute(cmd: CommandSpec, args: string): Promise<void> {
+    const context = {
+      input: args,
+      appendSystem: (t: string) => appendSystem(t),
+      appendCard: (title: string, body: string) => appendSystem(body, title),
+      clear: () => clearMessages(),
+      quit,
+    };
+    switch (cmd.name) {
+      case "help": {
+        if (args) {
+          const target = findCommand(args.trim().replace(/^\//, ""));
+          if (target) {
+            appendSystem(
+              `/${target.name}${target.args ? " " + target.args : ""}\n${target.summary}\n来源：${target.source}`,
+              "帮助",
+            );
+          } else {
+            appendSystem(`没有命令 /${args}`, "帮助");
+          }
+          return;
+        }
+        const lines = allCommands()
+          .map((c) => `/${c.name}${c.args ? " " + c.args : ""} — ${c.summary}`)
+          .join("\n");
+        appendSystem(lines, "可用命令");
+        if (dynamicCommands.value.length > 0) {
+          appendSystem(
+            dynamicCommands.value.map((c) => `/${c.name}`).join("\n"),
+            "扩展 / 技能 / 模板命令",
+          );
+        }
+        return;
+      }
+      case "clear":
+        context.clear();
+        return;
+      case "quit":
+        context.quit();
+        return;
+      case "config": {
+        const cfg = await call<unknown>("config_get");
+        appendSystem(pretty(cfg), "配置");
+        return;
+      }
+      case "models":
+        appendSystem(await listModels(args || undefined), "模型");
+        return;
+      case "model": {
+        if (!args) {
+          appendSystem(await listModels(), "模型");
+        } else if (args === "next") {
+          appendSystem("模型循环将在后续接入；先用 /model <name> 指定。", "模型");
+        } else {
+          await switchModel(args);
+        }
+        return;
+      }
+      case "thinking": {
+        if (!args) {
+          const state = rec(await call<unknown>("agent_get_state"));
+          appendSystem(`当前思考等级：${text(state?.thinkingLevel, "unknown")}`, "思考");
+        } else {
+          await call("agent_set_thinking", { level: args });
+          appendSystem(`思考等级已设为 ${args}`, "思考");
+        }
+        return;
+      }
+      case "new": {
+        await call("agent_new_session");
+        appendSystem("已开始新会话。", "会话");
+        return;
+      }
+      case "abort": {
+        await call("agent_abort");
+        appendSystem("已请求中止。", "运行");
+        return;
+      }
+      case "steer":
+      case "follow": {
+        if (!args) {
+          appendSystem(`用法：/${cmd.name} <text>`, "命令");
+          return;
+        }
+        await submitUserText(args, cmd.name === "steer" ? "steer" : "follow");
+        return;
+      }
+      case "bash": {
+        if (!args) {
+          appendSystem("用法：/bash <command>", "命令");
+          return;
+        }
+        const result = await call<unknown>("agent_bash", { command: args });
+        appendSystem(truncate(pretty(result)), "bash");
+        return;
+      }
+      case "compact": {
+        const result = await call<unknown>("agent_compact");
+        appendSystem(truncate(pretty(result)), "压缩");
+        return;
+      }
+      case "commands":
+        await listDynamic();
+        return;
+      case "reload": {
+        appendSystem("正在重启 Pi 核心…", "重载");
+        await call("agent_restart");
+        await loadDynamicCommands();
+        appendSystem("Pi 核心已重启。", "重载");
+        return;
+      }
+      case "doctor": {
+        const boot = rec(await call<unknown>("get_bootstrap_state"));
+        const tray = rec(await call<unknown>("tray_status"));
+        appendSystem(
+          pretty({
+            dataDir: boot?.dataDir,
+            pi: boot?.pi,
+            runtime: boot?.runtime,
+            tray,
+            config: boot?.config,
+          }),
+          "诊断",
+        );
+        return;
+      }
+      case "set": {
+        const parts = tokenizeArgs(args);
+        const path = parts[0];
+        if (!path || parts.length < 2) {
+          appendSystem("用法：/set <key> <value>，例如 /set ui.alwaysOnTop true", "配置");
+          return;
+        }
+        const raw = args.slice(args.indexOf(path) + path.length).trim();
+        const value: unknown =
+          raw === "true"
+            ? true
+            : raw === "false"
+              ? false
+              : raw !== "" && !Number.isNaN(Number(raw))
+                ? Number(raw)
+                : raw;
+        const cfg = rec(await call<unknown>("config_get"));
+        if (!cfg) {
+          appendSystem("无法读取配置。", "配置");
+          return;
+        }
+        const segs = path.split(".").filter(Boolean);
+        let cursor: Json = cfg;
+        for (let i = 0; i < segs.length - 1; i += 1) {
+          const seg = segs[i];
+          if (!seg) break;
+          const next = rec(cursor[seg]);
+          if (!next) {
+            appendSystem(`配置路径不存在：${path}`, "配置");
+            return;
+          }
+          cursor = next;
+        }
+        const last = segs[segs.length - 1];
+        if (!last) {
+          appendSystem("配置路径无效。", "配置");
+          return;
+        }
+        cursor[last] = value;
+        await call("config_set", { config: cfg });
+        appendSystem(`已设置 ${path} = ${JSON.stringify(value)}`, "配置");
+        return;
+      }
+      case "voice":
+      case "browser":
+      case "self":
+      case "agent":
+        appendSystem(`/${cmd.name} 将在对应阶段接入。`, "提示");
+        return;
+      case "autostart": {
+        if (!args) {
+          const st = rec(await call<unknown>("autostart_get"));
+          appendSystem(
+            `开机自启：${st?.enabled === true ? "已启用" : "已关闭"}\n配置值：${st?.configured === true ? "开" : "关"}`,
+            "开机自启",
+          );
+          return;
+        }
+        if (args !== "on" && args !== "off") {
+          appendSystem("用法：/autostart [on|off]", "命令");
+          return;
+        }
+        const st = rec(await call<unknown>("autostart_set", { enabled: args === "on" }));
+        appendSystem(
+          args === "on"
+            ? st?.enabled === true
+              ? "已启用开机自启。"
+              : "配置已更新，但注册项写入失败（可能被系统策略拦截）。"
+            : "已关闭开机自启。",
+          "开机自启",
+        );
+        return;
+      }
+      case "key": {
+        const provider = args.trim();
+        if (!provider) {
+          appendSystem("用法：/key <provider>，例如 /key deepseek", "密钥");
+          return;
+        }
+        keyPrompt.value = provider;
+        return;
+      }
+      case "pkg": {
+        const parts = tokenizeArgs(args || "list");
+        const res = rec(await call<unknown>("pi_cli_run", { args: parts }));
+        appendSystem(formatCli(res), "Pi 包管理");
+        return;
+      }
+      case "mcp": {
+        const res = rec(
+          await call<unknown>("pi_cli_run", { args: ["mcp", ...tokenizeArgs(args || "list")] }),
+        );
+        appendSystem(formatCli(res), "Pi MCP");
+        return;
+      }
+      case "login": {
+        if (!args.trim()) {
+          appendSystem("用法：/login <provider>", "登录");
+          return;
+        }
+        const res = rec(
+          await call<unknown>("pi_cli_run", {
+            args: ["auth", "login", args.trim()],
+            timeout_secs: 30,
+          }),
+        );
+        appendSystem(formatCli(res), "Pi 登录");
+        return;
+      }
+      case "tools":
+      case "resume":
+        appendSystem(`/${cmd.name} 尚未接入（Phase 1 后续 / 对应阶段）。`, "提示");
+        return;
+      default:
+        if (cmd.run) {
+          await cmd.run(context, args);
+          return;
+        }
+        appendSystem(`/${cmd.name} 尚未实现。`, "命令");
+    }
+  }
+
+  async function submit(raw: string): Promise<void> {
+    const parsed = parseSlashCommand(raw);
+    if (!parsed) {
+      if (raw.trim().startsWith("/")) {
+        appendSystem("无法解析这条命令。输入 /help 查看可用命令。", "命令");
+        return;
+      }
+      await submitUserText(raw);
+      return;
+    }
+
+    const cmd = findCommand(parsed.name);
+    const dynamic = dynamicCommands.value.find((c) => c.name === parsed.name);
+
+    if (!cmd && !dynamic) {
+      const suggestions = allCommands()
+        .filter((c) => c.name.startsWith(parsed.name.slice(0, 2)) || c.name.includes(parsed.name))
+        .slice(0, 5)
+        .map((c) => `/${c.name}`);
+      appendSystem(
+        `未知命令 /${parsed.name}。${suggestions.length ? `你是不是想用：${suggestions.join("、")}` : "输入 /help 查看命令。"}`,
+        "命令",
+      );
+      return;
+    }
+
+    if (!cmd && dynamic) {
+      await submitUserText(raw);
+      return;
+    }
+
+    try {
+      await execute(cmd as CommandSpec, parsed.args);
+    } catch (e) {
+      appendSystem(String(e), "命令失败");
+    }
+  }
+
+  function toggleMic() {
+    const next = !micOn;
+    setMicOn(next);
+    micEnabled.value = next;
+    orbState.value = next ? "listening" : "idle";
+    if (next) {
+      appendSystem("语音输入将在 Phase 2 接入 DeepSeek 在线 ASR。当前仅切换状态。", "语音");
+    }
+  }
+
+  return (
+    <div class="app">
+      <ChatHeader orb={orbState.value} />
+      <Transcript messages={messages.value} onToggleThinking={toggleThinking} />
+      <Composer onSubmit={(v) => void submit(v)} onMic={toggleMic} micOn={micOn} />
+      <KeyPrompt />
+    </div>
+  );
+}
+
+function formatCli(result: Json | null): string {
+  if (!result) return "没有输出。";
+  const code = result.code;
+  const stdout = text(result.stdout).trim();
+  const stderr = text(result.stderr).trim();
+  const parts = [`退出码：${code ?? "unknown"}`];
+  if (stdout) parts.push(stdout);
+  if (stderr) parts.push(stderr);
+  return truncate(parts.join("\n\n"));
+}

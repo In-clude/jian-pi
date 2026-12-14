@@ -1,0 +1,540 @@
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+
+use crate::config::{self, AppConfig};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeState {
+    Stopped,
+    Starting,
+    Ready,
+    Busy,
+    #[allow(dead_code)]
+    Restarting,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PiLocation {
+    pub program: String,
+    pub prefix_args: Vec<String>,
+    pub display: String,
+    pub version: Option<String>,
+}
+
+struct Inner {
+    child: Option<Child>,
+    stdin_tx: Option<mpsc::Sender<String>>,
+    state: RuntimeState,
+    detail: String,
+    location: Option<PiLocation>,
+}
+
+pub struct Runtime {
+    app: AppHandle,
+    root: PathBuf,
+    cfg: RwLock<AppConfig>,
+    inner: Mutex<Inner>,
+    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+impl Runtime {
+    pub fn new(app: AppHandle, root: PathBuf, cfg: AppConfig) -> Self {
+        Self {
+            app,
+            root,
+            cfg: RwLock::new(cfg),
+            inner: Mutex::new(Inner {
+                child: None,
+                stdin_tx: None,
+                state: RuntimeState::Stopped,
+                detail: "尚未启动".into(),
+                location: None,
+            }),
+            pending: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn config(&self) -> AppConfig {
+        self.cfg.read().await.clone()
+    }
+
+    pub async fn replace_config(&self, cfg: AppConfig) -> Result<(), String> {
+        config::save(&self.root, &cfg)?;
+        *self.cfg.write().await = cfg;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self) -> Value {
+        let inner = self.inner.lock().await;
+        json!({
+            "state": inner.state.clone(),
+            "detail": inner.detail.clone(),
+            "location": inner.location.clone(),
+            "dataDir": self.root,
+        })
+    }
+
+    async fn set_state(&self, state: RuntimeState, detail: impl Into<String>) {
+        let detail = detail.into();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.state = state.clone();
+            inner.detail = detail.clone();
+        }
+        let _ = self.app.emit(
+            "agent:state",
+            json!({ "state": state, "detail": detail }),
+        );
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<Value, String> {
+        {
+            let inner = self.inner.lock().await;
+            if matches!(
+                inner.state,
+                RuntimeState::Starting | RuntimeState::Ready | RuntimeState::Busy
+            ) {
+                drop(inner);
+                return Ok(self.snapshot().await);
+            }
+        }
+
+        self.stop_internal().await;
+
+        let mut cfg = self.cfg.write().await.clone();
+        if cfg.agent.session_id.trim().is_empty() {
+            cfg.agent.session_id = cfg.resolve_session_id();
+            config::save(&self.root, &cfg)?;
+            *self.cfg.write().await = cfg.clone();
+        }
+
+        self.set_state(RuntimeState::Starting, "正在启动 Pi 核心").await;
+        let location = locate(&cfg, &self.root).await?;
+        let workspace = cfg.resolve_workspace(&self.root);
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let agent_dir = self.root.join("agent");
+        let session_dir = self.root.join("sessions");
+
+        let mut cmd = Command::new(&location.program);
+        cmd.args(&location.prefix_args)
+            .arg("--mode")
+            .arg("rpc")
+            .arg("--agent-dir")
+            .arg(&agent_dir)
+            .arg("--session-dir")
+            .arg(&session_dir)
+            .arg("--session-id")
+            .arg(&cfg.agent.session_id)
+            .arg("--name")
+            .arg("JianPi")
+            .current_dir(&workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        for (env_name, secret_name) in [
+            ("DEEPSEEK_API_KEY", "provider/deepseek"),
+            ("OPENAI_API_KEY", "provider/openai"),
+            ("ANTHROPIC_API_KEY", "provider/anthropic"),
+            ("OPENROUTER_API_KEY", "provider/openrouter"),
+            ("GEMINI_API_KEY", "provider/gemini"),
+        ] {
+            if let Ok(key) = crate::secrets::get(secret_name) {
+                if !key.trim().is_empty() {
+                    cmd.env(env_name, key);
+                }
+            }
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "无法启动 Pi（{}）：{e}",
+                location.program
+            )
+        })?;
+        let stdin = child.stdin.take().ok_or("Pi stdin 不可用")?;
+        let stdout = child.stdout.take().ok_or("Pi stdout 不可用")?;
+        let stderr = child.stderr.take().ok_or("Pi stderr 不可用")?;
+
+        let (tx, mut rx) = mpsc::channel::<String>(128);
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        {
+            let mut inner = self.inner.lock().await;
+            inner.child = Some(child);
+            inner.stdin_tx = Some(tx);
+            inner.location = Some(location.clone());
+        }
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.read_stdout(stdout).await;
+        });
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.read_stderr(stderr).await;
+        });
+
+        match self
+            .command(json!({"type":"get_state"}), Duration::from_secs(20))
+            .await
+        {
+            Ok(data) => {
+                let session_id = data
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(id) = session_id {
+                    let mut cfg = self.cfg.write().await.clone();
+                    if !id.is_empty() && cfg.agent.session_id != id {
+                        cfg.agent.session_id = id;
+                        let _ = config::save(&self.root, &cfg);
+                        *self.cfg.write().await = cfg;
+                    }
+                }
+                self.set_state(RuntimeState::Ready, "Pi 核心已就绪").await;
+                Ok(json!({
+                    "state": RuntimeState::Ready,
+                    "location": location,
+                    "session": data,
+                }))
+            }
+            Err(e) => {
+                self.set_state(RuntimeState::Failed, format!("Pi 启动失败：{e}")).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn read_stdout(self: Arc<Self>, stdout: tokio::process::ChildStdout) {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::<u8>::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if n > 8 * 1024 * 1024 {
+                        tracing::error!("pi stdout line too long");
+                        break;
+                    }
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                    }
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let value: Value = match serde_json::from_slice(&buf) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("invalid pi record: {e}");
+                            continue;
+                        }
+                    };
+                    self.handle_record(value).await;
+                }
+                Err(e) => {
+                    tracing::warn!("pi stdout error: {e}");
+                    break;
+                }
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        inner.child = None;
+        inner.stdin_tx = None;
+        if inner.state != RuntimeState::Stopped {
+            inner.state = RuntimeState::Stopped;
+            inner.detail = "Pi 进程已退出".into();
+        }
+        drop(inner);
+        let _ = self.app.emit(
+            "agent:state",
+            json!({ "state": RuntimeState::Stopped, "detail": "Pi 进程已退出" }),
+        );
+    }
+
+    async fn read_stderr(self: Arc<Self>, stderr: tokio::process::ChildStderr) {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = line.trim_end();
+                    if !text.is_empty() {
+                        tracing::info!("pi stderr: {text}");
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    async fn handle_record(&self, value: Value) {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "response" {
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                let tx = self
+                    .pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(id));
+                if let Some(tx) = tx {
+                    if value.get("success").and_then(Value::as_bool).unwrap_or(false) {
+                        let _ = tx.send(Ok(value.get("data").cloned().unwrap_or(Value::Null)));
+                    } else {
+                        let err = value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi 命令失败")
+                            .to_string();
+                        let _ = tx.send(Err(err));
+                    }
+                }
+            }
+            return;
+        }
+
+        match kind {
+            "agent_start" => self.set_state(RuntimeState::Busy, "运行中").await,
+            "agent_settled" => {
+                let aborted = value.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                self.set_state(
+                    RuntimeState::Ready,
+                    if aborted { "已中止" } else { "就绪" },
+                )
+                .await;
+            }
+            "session_info_changed" => {}
+            _ => {}
+        }
+
+        let _ = self.app.emit("agent:event", value);
+    }
+
+    pub async fn command(&self, mut cmd: Value, timeout: Duration) -> Result<Value, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        cmd["id"] = Value::String(id.clone());
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .map_err(|_| "pending map poisoned")?
+            .insert(id.clone(), tx);
+
+        let line = serde_json::to_string(&cmd).map_err(|e| e.to_string())? + "\n";
+        let sender = {
+            let inner = self.inner.lock().await;
+            inner.stdin_tx.clone()
+        }
+        .ok_or("Pi 尚未启动")?;
+        if sender.send(line).await.is_err() {
+            return Err("Pi stdin 已关闭".into());
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Pi 响应通道关闭".into()),
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
+                }
+                Err("Pi 命令超时".into())
+            }
+        }
+    }
+
+    pub async fn send_raw(&self, value: Value) -> Result<(), String> {
+        let line = serde_json::to_string(&value).map_err(|e| e.to_string())? + "\n";
+        let sender = {
+            let inner = self.inner.lock().await;
+            inner.stdin_tx.clone()
+        }
+        .ok_or("Pi 尚未启动")?;
+        sender.send(line).await.map_err(|_| "Pi stdin 已关闭".to_string())
+    }
+
+    pub async fn submit(&self, text: &str, mode: Option<&str>) -> Result<Value, String> {
+        let busy = {
+            let inner = self.inner.lock().await;
+            matches!(inner.state, RuntimeState::Busy)
+        };
+        match mode {
+            Some("steer") => {
+                self.command(
+                    json!({"type":"steer","message":text}),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+            Some("follow") => {
+                self.command(
+                    json!({"type":"follow_up","message":text}),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+            _ => {
+                let mut cmd = json!({"type":"prompt","message":text});
+                if busy {
+                    cmd["streamingBehavior"] = Value::String("steer".into());
+                }
+                self.command(cmd, Duration::from_secs(30)).await
+            }
+        }
+    }
+
+    pub async fn abort(&self) -> Result<Value, String> {
+        self.command(json!({"type":"abort"}), Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn new_session(&self) -> Result<Value, String> {
+        let data = self
+            .command(json!({"type":"new_session"}), Duration::from_secs(30))
+            .await?;
+        if let Ok(state) = self
+            .command(json!({"type":"get_state"}), Duration::from_secs(15))
+            .await
+        {
+            if let Some(id) = state.get("sessionId").and_then(Value::as_str) {
+                let mut cfg = self.cfg.write().await.clone();
+                cfg.agent.session_id = id.to_string();
+                let _ = config::save(&self.root, &cfg);
+                *self.cfg.write().await = cfg;
+            }
+        }
+        Ok(data)
+    }
+
+    pub async fn stop_internal(&self) {
+        let (child, sender) = {
+            let mut inner = self.inner.lock().await;
+            (inner.child.take(), inner.stdin_tx.take())
+        };
+        drop(sender);
+        if let Some(mut child) = child {
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let _ = child.kill().await;
+        }
+        self.set_state(RuntimeState::Stopped, "已停止").await;
+    }
+
+    pub async fn stop(&self) -> Result<Value, String> {
+        self.stop_internal().await;
+        Ok(self.snapshot().await)
+    }
+}
+
+pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<PiLocation, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !cfg.pi.binary.trim().is_empty() {
+        candidates.push(PathBuf::from(cfg.pi.binary.trim()));
+    }
+    if let Ok(p) = std::env::var("JIANPI_PI_BIN") {
+        if !p.trim().is_empty() {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    candidates.push(
+        root.join("runtime")
+            .join("pi")
+            .join(&cfg.pi.managed_version)
+            .join("pi.exe"),
+    );
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let npm = PathBuf::from(appdata).join("npm");
+        for name in ["pi.exe", "pi.cmd", "pi.bat"] {
+            candidates.push(npm.join(name));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["pi.exe", "pi.cmd", "pi.bat"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (program, prefix_args, display) = if ext == "cmd" || ext == "bat" {
+            (
+                "cmd.exe".to_string(),
+                vec!["/C".to_string(), path.display().to_string()],
+                format!("{}（cmd）", path.display()),
+            )
+        } else {
+            (
+                path.display().to_string(),
+                Vec::new(),
+                path.display().to_string(),
+            )
+        };
+        let version = probe_version(&program, &prefix_args).await;
+        return Ok(PiLocation {
+            program,
+            prefix_args,
+            display,
+            version,
+        });
+    }
+
+    Err("未找到 Pi。请安装 @earendil-works/pi-coding-agent，或在设置中指定 pi 路径。".into())
+}
+
+async fn probe_version(program: &str, prefix_args: &[String]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(prefix_args)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+}

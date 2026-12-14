@@ -1,0 +1,53 @@
+export type Role = "user" | "assistant" | "system";
+
+export interface TextBlock {
+  kind: "text";
+  text: string;
+}
+
+export interface ThinkingBlockData {
+  kind: "thinking";
+  text: string;
+  startedAt: number;
+  endedAt?: number;
+  collapsed: boolean;
+}
+
+export interface ToolBlock {
+  kind: "tool";
+  id: string;
+  name: string;
+  args?: unknown;
+  state: "running" | "ok" | "error";
+  result?: string;
+  startedAt: number;
+  endedAt?: number;
+}
+
+export type Block = TextBlock | ThinkingBlockData | ToolBlock;
+
+export interface ChatMessage {
+  id: string;
+  role: Role;
+  blocks: Block[];
+  ts: number;
+  streaming?: boolean;
+}
+
+export type RuntimeState =
+  | "stopped"
+  | "starting"
+  | "ready"
+  | "busy"
+  | "restarting"
+  | "failed";
+
+export type OrbState = "idle" | "listening" | "thinking" | "speaking";
+
+export interface CommandContext {
+  input: string;
+  appendSystem: (text: string) => void;
+  appendCard: (title: string, body: string) => void;
+  clear: () => void;
+  quit: () => void;
+}

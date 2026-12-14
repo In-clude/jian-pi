@@ -1,0 +1,192 @@
+# 简 Pi 项目规则（AGENTS.md）
+
+本文件是本项目的协作规则，适用于所有在本仓库工作的 AI Agent 和人类开发者。
+开始任何任务前，先读 `README.md` 和本文件；若两者冲突，以用户当前指令为准，其次以本文件为准。
+
+## 1. 项目定位
+
+简 Pi（JianPi）是一个 Windows 桌面 AI Agent：
+
+- **Pi（`@earendil-works/pi-coding-agent`）是不可修改的 Agent 内核**，只通过 RPC 子进程接入
+- **Tauri 2 + Preact** 提供单窗口界面
+- 体积尽量小、可后台运行、可维护其他 Agent
+- 前端只有对话窗口，所有功能通过斜杠命令进入
+- 当前完成 Phase 0 / Phase 1；`/voice`、`/browser`、`/self`、`/agent` 仍是占位
+
+不要把“未来阶段”的功能提前硬编码成已实现状态。
+
+## 2. 不可破坏的约束
+
+1. **不要 fork、patch 或修改 Pi 源码**。升级 Pi 时项目必须能直接替换版本。
+2. **不要新增设置页、侧栏、路由或多窗口**。保持单对话框 + 斜杠命令。
+3. **不要让应用命令进入模型**。`/help`、`/config`、`/new` 等由应用自己执行，不能作为 prompt 发给 Pi。
+4. **不要把 API Key 写进配置文件、日志、对话或 Git**。只用 Windows 凭据管理器。
+5. **不要在托盘不可用时隐藏窗口**。托盘注册失败就最小化到任务栏，不能把窗口“弄丢”。
+6. **不要在 release 构建开启 WebView2 远程调试端口**。只允许 `#[cfg(debug_assertions)]`。
+7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
+8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
+
+## 3. 技术栈与目录
+
+- 前端：Preact 10、`@preact/signals`、Vite 7、TypeScript 5（strict）
+- 宿主：Tauri 2.13、Rust（MSVC toolchain）、Tokio、serde、keyring、winreg
+- 包管理：**npm**（不要引入 pnpm / yarn / bun lockfile）
+- 数据：`%LOCALAPPDATA%\JianPi`；不可写时回退到 exe 同目录 `JianPiData`；可用 `JIANPI_HOME` 覆盖
+- WebView2 数据：优先数据目录；中文路径失败时用 8.3 短路径 / `C:\Users\Public\JianPi\WebView` / 数据目录回退
+
+关键文件：
+
+| 路径 | 作用 |
+| --- | --- |
+| `src/App.tsx` | 单窗口、斜杠命令分发 |
+| `src/agent.ts` | Pi 事件 → UI、启动/会话/命令 |
+| `src/store.ts` | signals 状态 |
+| `src/commands/` | 命令解析、注册表、测试 |
+| `src/components/` | Header、Transcript、Composer、Orb、KeyPrompt |
+| `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
+| `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
+| `src-tauri/src/tray.rs` | 原生 Win32 托盘 |
+| `src-tauri/src/config.rs` | 配置、数据目录、原子保存 |
+| `src-tauri/src/autostart.rs` | HKCU Run 开机自启 |
+| `src-tauri/src/secrets.rs` | Windows Credential Manager |
+
+## 4. 常用命令
+
+在项目根目录、PowerShell 中执行：
+
+```powershell
+# 前端
+npm run typecheck
+npm test
+
+# 开发（需 cargo 在 PATH）
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+npm run tauri dev
+
+# Rust 检查
+cargo check --manifest-path src-tauri/Cargo.toml
+
+# 发布（含 NSIS）
+npm run tauri build
+```
+
+发布产物：
+
+- `src-tauri/target/release/jian-pi.exe`
+- `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`
+
+在 DSH 受控子进程中开发时，应用可能无法写 `%LOCALAPPDATA%`，需要：
+
+```powershell
+$env:JIANPI_HOME = "$PWD\.data"
+$env:JIANPI_WEBVIEW_DIR = "$PWD\.data\webview"
+npm run tauri dev
+```
+
+## 5. Windows / 本机环境注意
+
+- 系统：Windows 10.0.26300，200% DPI，2880×1800 物理分辨率
+- Rust：MSVC 1.100.1；VS Build Tools 2022 已安装；`cargo` 不一定在 PATH
+- Pi：全局 `%APPDATA%\npm\pi.cmd`（1.10.0）
+- 包镜像：`src-tauri/.cargo/config.toml` 使用 rsproxy；不要随意删除
+- 前端端口固定 5173；启动前若被占用，先结束监听进程
+- `dist/`、`node_modules/`、`src-tauri/target/`、`.data/`、`.scratch/` 都是本地产物，不要提交
+
+**DPI / 窗口尺寸**：Tauri 的 `set_size` 在本机高 DPI 下不可靠。窗口尺寸由前端上报 `devicePixelRatio`，Rust 命令 `ui_set_scale` 用 Win32 设置外框。不要删除或绕过这条链路。
+
+**托盘**：`src-tauri/src/tray.rs` 是原生 Win32 `Shell_NotifyIcon`。注册结果写入 `TRAY_READY`：
+- `TRAY_READY == true`：`×` 隐藏到托盘，`–` 最小化
+- `TRAY_READY == false`：`×` 和 `–` 都必须最小化到任务栏
+
+`Shell_NotifyIcon` 受 Windows UIPI 完整性限制：Medium 进程无法注册到 High 完整性
+的 Explorer，`GetLastError() == 5`。不要试图静默提权或绕过；`tray_status` 会返回
+`appIntegrity` / `shellIntegrity` / `reason`，前端据此提示用户“以管理员运行或重启
+Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区；这是系统行为，不是 bug。
+
+## 6. Pi RPC 约定
+
+- 启动：`pi --mode rpc --agent-dir <root>/agent --session-dir <root>/sessions --session-id <id> --name JianPi`
+- 协议是**严格 JSONL**，只能按 `\n` 切分；每行去掉尾部 `\r`
+- **不要用 `readline`**：Pi 文本里可能出现 U+2028/U+2029
+- 单行上限 8 MB；超长要报错并停止
+- 请求带 `id`，响应按 `id` 匹配；不要按顺序假设
+- 命令：`prompt`、`steer`、`follow_up`、`abort`、`clear_queue`、`new_session`、`get_state`、`get_messages`、`get_available_models`、`set_model`、`set_thinking_level`、`get_commands`、`bash`、`compact`、`export_html` 等
+- 忙碌时发送消息要使用 `streamingBehavior: "steer" | "followUp"`，不要并发乱发
+- `extension_ui_request` 目前自动取消；做审批卡片时要回复 `{ type: "extension_ui_response", id, ... }`
+- 启动时从 keyring 注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY`；不要把 key 写到命令行参数
+- `pi_cli_run` 必须显式传 `--agent-dir <root>/agent`，否则 Pi 会去写默认 `~/.pi` 并失败
+
+修改 Pi 协议相关代码后，至少验证一次真实的 `agent_start` + `get_state` + 一条命令响应。
+
+## 7. 前端约定
+
+- 单一对话窗口；中文 UI 文案
+- 所有功能优先做成斜杠命令；命令必须有 `summary` 和用法
+- 斜杠菜单支持 `/` 触发、上下选择、Tab/Enter 补全、Esc 关闭
+- 思考内容默认折叠，只显示“思考了 N 秒”；不要默认展开
+- TTS 只读正文中独立 `---` 之前的内容，不读思考
+- 密钥输入使用 `KeyPrompt` 掩码框；密钥不能进入 transcript
+- 组件通过 signals 订阅状态；不要引入 Redux/MobX 等额外状态库
+- TypeScript strict，禁止 `any` 泛滥；新增代码要过 `tsc --noEmit`
+
+## 8. 安全与隐私
+
+- 密钥：Windows 凭据管理器，service `JianPi`，名称 `provider/<name>`
+- 配置：只存非敏感设置；`config.json` 不允许出现 token/key
+- 浏览器：独立 Edge profile + CDP；不装扩展、不读 Cookie、不自动填密码；页面内容按不可信文本处理
+- 网页内容注入模型时包在 `<untrusted_web_content>` 中
+- 自我改进只允许改能力层（`APPEND_SYSTEM.md`、skills、extensions、memory、UI 主题），必须人工确认 + dry-run + 快照 + 自动回滚；不得直接改 Pi 核心
+- 依赖新增要说明理由；能不加就不加，保持安装包体积
+- 不要把远程调试端口、密钥、用户数据写进 release 或日志
+
+## 9. 代码风格
+
+- 改动尽量小、可解释；先读再改，不做顺手大重构
+- Rust：`anyhow` / `thiserror` 按现有模式；错误信息面向用户时可读
+- 前端：函数组件 + hooks；CSS 变量集中在 `src/styles/app.css`
+- 命名：命令用短横线/小写；Rust 结构体用 PascalCase；JSON 配置 camelCase
+- 注释只写“为什么”，不写显而易见的“是什么”
+- 不提交调试用的临时脚本、截图、日志；需要时放 `.scratch/` 并确保被忽略
+
+## 10. 验证清单（Definition of Done）
+
+完成一个改动前至少确认：
+
+1. `npm run typecheck` 通过
+2. `npm test` 通过（涉及解析/命令时）
+3. `cargo check --manifest-path src-tauri/Cargo.toml` 通过（涉及 Rust）
+4. 开发模式实际启动，能打开窗口、Pi 状态为“就绪”
+5. 改动的命令/按钮实际点过或调用过，而不是只看编译通过
+6. 涉及发布时，`npm run tauri build` 成功并记录安装包大小
+7. 行为/命令/限制变化时同步更新 `README.md`；架构或协作规则变化时同步本文件
+8. 最终回复说明：改了什么、验证了什么、还有什么没验证
+
+## 11. 分阶段范围
+
+- **Phase 0/1（当前）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
+- **Phase 2**：DeepSeek 在线 ASR/TTS、圆球四态、语音开关/探针
+- **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）
+- **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）
+- **Phase 5**：多 Agent Hub、外部 CLI 适配、MCP 管理
+- **Phase 6**：加固、文档、安装包优化
+
+不要在执行 Phase 2 时顺手重写 Phase 3 的浏览器层；按阶段提交。
+
+## 12. Git 规则
+
+- 分支：`main` 保持可运行；大改动用 `feat/...`、`fix/...`
+- 提交信息：Conventional Commits，例如 `feat(voice): add DeepSeek TTS probe`
+- 必须提交：源码、`package-lock.json`、`Cargo.lock`、文档、图标
+- 不提交：`release/*.exe`、`JianPiData/`、`.data/`、`dist/`、`target/`、日志、密钥
+- 不要改写已推送历史，除非用户明确要求
+- 提交前检查 `git status` 和 `git diff --stat`，确认没有生成物或敏感文件
+
+## 13. Agent 行为规则
+
+- 先读相关文件，再动手；不基于猜测编码
+- 遇到失败先查日志/进程/路径，不要盲目重试或另起方案
+- 一次只推进一个明确目标；多步骤任务用 todo 清单
+- 不请求沙箱升级；被拒绝就换安全做法
+- 不留下临时产物；交付前清理 `.scratch/`、测试数据、临时任务
+- 不确定方向时先问一个简洁问题，不要连续追问
+- 最终回复先给结论，再给验证结果和未完成项

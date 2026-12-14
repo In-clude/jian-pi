@@ -1,0 +1,148 @@
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { allCommands, filterCommands, findCommand, type CommandSpec } from "../commands/registry";
+import { parseSlashCommand } from "../commands/parse";
+import { SlashMenu } from "./SlashMenu";
+
+export function Composer({
+  onSubmit,
+  onMic,
+  micOn,
+}: {
+  onSubmit: (text: string) => void;
+  onMic: () => void;
+  micOn: boolean;
+}) {
+  const [text, setText] = useState("");
+  const [active, setActive] = useState(0);
+  const [menuDismissed, setMenuDismissed] = useState(false);
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+
+  const query = text.startsWith("/") ? text.slice(1) : "";
+  const menuOpen =
+    text.startsWith("/") &&
+    !menuDismissed &&
+    !query.includes(" ") &&
+    filterCommands(query).length > 0;
+
+  const list = useMemo(() => filterCommands(query).slice(0, 12), [query]);
+
+  useEffect(() => {
+    setActive(0);
+  }, [query]);
+
+  useEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [text]);
+
+  function submit(value: string) {
+    const v = value.trim();
+    if (!v) return;
+    onSubmit(v);
+    setText("");
+    setMenuDismissed(false);
+  }
+
+  function pick(cmd: CommandSpec) {
+    const next = `/${cmd.name} `;
+    setText(next);
+    setMenuDismissed(true);
+    requestAnimationFrame(() => areaRef.current?.focus());
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (menuOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActive((i) => (i + 1) % list.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActive((i) => (i - 1 + list.length) % list.length);
+        return;
+      }
+      if (e.key === "Tab" || e.key === "Enter") {
+        e.preventDefault();
+        const cmd = list[active];
+        if (cmd) {
+          if (cmd.args) pick(cmd);
+          else submit(`/${cmd.name}`);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMenuDismissed(true);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit(text);
+    }
+  }
+
+  function onInput(value: string) {
+    setText(value);
+    if (!value.startsWith("/")) setMenuDismissed(false);
+  }
+
+  return (
+    <div class="composer">
+      {menuOpen && (
+        <SlashMenu
+          query={query}
+          active={active}
+          onHover={setActive}
+          onPick={(cmd) => {
+            if (cmd.args) pick(cmd);
+            else submit(`/${cmd.name}`);
+          }}
+        />
+      )}
+      <div class="composer-box">
+        <textarea
+          ref={areaRef}
+          value={text}
+          rows={1}
+          placeholder="输入消息，或 / 使用命令"
+          onInput={(e) => onInput((e.target as HTMLTextAreaElement).value)}
+          onKeyDown={onKeyDown}
+        />
+        <div class="composer-actions">
+          <button
+            class={`icon-btn mic ${micOn ? "on" : ""}`}
+            title={micOn ? "停止语音输入" : "开始语音输入"}
+            onClick={onMic}
+          >
+            {micOn ? "■" : "◉"}
+          </button>
+          <button
+            class="icon-btn send"
+            title="发送"
+            disabled={!text.trim()}
+            onClick={() => submit(text)}
+          >
+            ↑
+          </button>
+        </div>
+      </div>
+      <div class="composer-hint">
+        <span>
+          <kbd>/</kbd> 命令
+        </span>
+        <span>
+          <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行
+        </span>
+        {text.startsWith("/") && !menuOpen && query.length > 0 && (
+          <span class="muted">{findCommand(parseSlashCommand(text)?.name ?? "") ? "" : "未知命令"}</span>
+        )}
+        <span class="muted">{allCommands().length} 个命令</span>
+      </div>
+    </div>
+  );
+}
