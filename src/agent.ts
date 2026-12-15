@@ -32,6 +32,13 @@ function str(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
+// Pi 把请求失败放在 message.errorMessage 里，content 为空；不单独取出来界面上就是“没响应”。
+function assistantError(msg: Json | null): string {
+  const detail = str(msg?.errorMessage).trim();
+  if (!detail && str(msg?.stopReason) !== "error") return "";
+  return detail || "请求失败（无错误详情）";
+}
+
 function patchMessage(id: string, fn: (m: ChatMessage) => ChatMessage): void {
   messages.value = messages.value.map((m) => (m.id === id ? fn(m) : m));
 }
@@ -196,6 +203,8 @@ function hydrateMessages(data: unknown): void {
     const role = str(msg.role);
     if (role !== "user" && role !== "assistant") continue;
     const blocks = contentToBlocks(msg.content);
+    const error = role === "assistant" ? assistantError(msg) : "";
+    if (error) blocks.push({ kind: "text", text: `请求失败：${error}` });
     if (blocks.length === 0) continue;
     out.push({
       id: nextId(role === "user" ? "u" : "a"),
@@ -265,12 +274,13 @@ function handlePiEvent(payload: unknown): void {
       if (str(msg?.role) !== "assistant") return;
       const id = currentAssistant ?? ensureAssistant();
       const blocks = contentToBlocks(msg?.content);
+      const error = assistantError(msg);
       const hasText = blocks.some((b) => b.kind === "text" && b.text.length > 0);
-      patchMessage(id, (m) => ({
-        ...m,
-        blocks: hasText ? blocks.concat(m.blocks.filter((b) => b.kind === "tool")) : m.blocks,
-        streaming: false,
-      }));
+      patchMessage(id, (m) => {
+        const next = hasText ? blocks.concat(m.blocks.filter((b) => b.kind === "tool")) : [...m.blocks];
+        if (error) next.push({ kind: "text", text: `请求失败：${error}` });
+        return { ...m, blocks: next, streaming: false };
+      });
       return;
     }
     case "tool_execution_start": {

@@ -54,6 +54,7 @@ npm run tauri dev
 - `/`：命令菜单；`↑/↓` 选择，`Enter` 执行/补全，`Esc` 关闭
 - `/key <provider>`：设置 API Key（掩码输入，保存到凭据管理器并重启 Pi）。可用 `deepseek`、`openai`、`anthropic`、`openrouter`、`gemini`、`opencode`、`opencode-go`
   - OpenCode Zen（`opencode`）与 OpenCode Go（`opencode-go`）在 Pi 中共用 `OPENCODE_API_KEY`，两个入口保存的是同一份凭据 `provider/opencode`，后设置的会覆盖先设置的
+  - OpenCode Go 订阅 Key 要选 `opencode-go/...` 下的模型（如 `/model opencode-go/deepseek-v4.1-flash`）；`opencode/...` 是 Zen 按余额计费，余额为空时会报 402
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
 - `/doctor`：查看数据目录、Pi 路径、运行状态与配置
 - `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭

@@ -93,21 +93,39 @@ export function App() {
     const models = arr(data?.models)
       .map((m) => rec(m))
       .filter((m): m is Json => m !== null);
-    const q = pattern.toLowerCase();
-    const match = models.find((m) => {
-      const provider = text(m.provider).toLowerCase();
-      const id = text(m.id).toLowerCase();
-      const name = text(m.name).toLowerCase();
-      return `${provider}/${id}` === q || id === q || name === q || `${provider}/${id}`.includes(q) || id.includes(q);
-    });
-    if (!match) {
+    const q = pattern.trim().toLowerCase();
+    if (!q) {
+      appendSystem("用法：/model <供应商/模型>，例如 /model opencode-go/deepseek-v4.1-flash", "模型");
+      return;
+    }
+    const fields = models.map((m) => ({
+      provider: text(m.provider),
+      id: text(m.id),
+      name: text(m.name),
+    }));
+    const ref = (x: { provider: string; id: string }) => `${x.provider}/${x.id}`.toLowerCase();
+    // 同名模型可能分别挂在 opencode（按余额计费）和 opencode-go（订阅）下，不能盲选第一个。
+    let matches = fields.filter((x) => ref(x) === q);
+    if (matches.length === 0) {
+      matches = fields.filter((x) => x.id.toLowerCase() === q || x.name.toLowerCase() === q);
+    }
+    if (matches.length === 0) {
+      matches = fields.filter((x) => ref(x).includes(q) || x.id.toLowerCase().includes(q));
+    }
+    if (matches.length === 0) {
       appendSystem(`未找到模型 “${pattern}”。用 /models 查看列表。`, "模型");
       return;
     }
-    const provider = text(match.provider);
-    const id = text(match.id);
-    await call("agent_set_model", { provider, modelId: id });
-    appendSystem(`已切换到 ${provider}/${id}`, "模型");
+    if (matches.length > 1) {
+      const shown = matches.slice(0, 12).map((x) => `- ${x.provider}/${x.id}`);
+      if (matches.length > shown.length) shown.push(`… 另有 ${matches.length - shown.length} 个`);
+      appendSystem(`匹配到多个模型，请用 供应商/模型 指定：\n${shown.join("\n")}`, "模型");
+      return;
+    }
+    const match = matches[0];
+    if (!match) return;
+    await call("agent_set_model", { provider: match.provider, modelId: match.id });
+    appendSystem(`已切换到 ${match.provider}/${match.id}`, "模型");
   }
 
   async function listDynamic(): Promise<void> {
