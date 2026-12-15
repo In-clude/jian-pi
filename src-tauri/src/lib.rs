@@ -208,6 +208,10 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
                 if let Err(e) = autostart::enable() {
                     tracing::warn!("failed to enable autostart: {e}");
                 }
+            } else if autostart::is_enabled() {
+                if let Err(e) = autostart::disable() {
+                    tracing::warn!("failed to disable autostart: {e}");
+                }
             }
 
             if tray::create(app.handle()) {

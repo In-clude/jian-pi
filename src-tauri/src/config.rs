@@ -71,7 +71,7 @@ pub struct SystemConfig {
 impl Default for SystemConfig {
     fn default() -> Self {
         Self {
-            autostart: true,
+            autostart: false,
             close_to_tray: true,
             start_hidden: false,
         }
@@ -193,5 +193,19 @@ impl AppConfig {
             self.agent.session_id = uuid::Uuid::new_v4().to_string();
         }
         self.agent.session_id.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_defaults_to_disabled() {
+        assert!(!SystemConfig::default().autostart);
+        assert!(!AppConfig::default().system.autostart);
+
+        let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
+        assert!(!cfg.system.autostart);
     }
 }

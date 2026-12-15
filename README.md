@@ -19,7 +19,7 @@ Pi 核心 + Tauri 2 + Preact 的轻量桌面 Agent。当前处于 **Phase 0 / Ph
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
-- 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认开，`/autostart off` 关闭）
+- 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` 等环境变量
 - 测试：8 个前端单元测试通过；`cargo check` 通过；NSIS 安装包构建通过
 
@@ -55,7 +55,7 @@ npm run tauri dev
 - `/key deepseek`：设置 API Key（保存到凭据管理器并重启 Pi）
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
 - `/doctor`：查看数据目录、Pi 路径、运行状态与配置
-- `/autostart off`：关闭开机自启
+- `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭
 
 ## 目录
 
@@ -71,8 +71,8 @@ npm run tauri dev
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`（约 12.4 MB，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 2.52 MiB）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`（约 12.1 MB，需系统 WebView2）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 2.47 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
 
 ## 绿色版
