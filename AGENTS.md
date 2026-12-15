@@ -66,14 +66,15 @@ npm run tauri dev
 # Rust 检查
 cargo check --manifest-path src-tauri/Cargo.toml
 
-# 发布（含 NSIS）
-npm run tauri build
+# 发布（含 NSIS、代码签名，并同步 release/）
+npm run release
 ```
 
 发布产物：
 
-- `src-tauri/target/release/jian-pi.exe`
-- `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`
+- `src-tauri/target/release/jian-pi.exe`（签名后同步到 `release/jian-pi.exe`）
+- `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（签名后同步到 `release/`）
+- 单独执行 `npm run tauri build` 时，Tauri 打包后会还原未签名的独立主程序；需要已签名主程序时必须用 `npm run release`
 
 在 DSH 受控子进程中开发时，应用可能无法写 `%LOCALAPPDATA%`，需要：
 
@@ -157,7 +158,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 3. `cargo check --manifest-path src-tauri/Cargo.toml` 通过（涉及 Rust）
 4. 开发模式实际启动，能打开窗口、Pi 状态为“就绪”
 5. 改动的命令/按钮实际点过或调用过，而不是只看编译通过
-6. 涉及发布时，`npm run tauri build` 成功并记录安装包大小
+6. 涉及发布时，`npm run release` 成功并记录安装包大小
 7. 行为/命令/限制变化时同步更新 `README.md`；架构或协作规则变化时同步本文件
 8. 最终回复说明：改了什么、验证了什么、还有什么没验证
 

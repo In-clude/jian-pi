@@ -73,8 +73,23 @@ npm run tauri dev
 ## 构建产物
 
 - 发布程序：`src-tauri/target/release/jian-pi.exe`（约 12.1 MB，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 2.47 MiB）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 2.50 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
+
+## 代码签名
+
+发布构建使用 `npm run release`：先执行 `tauri build`，再签名 Tauri 打包后还原的独立主程序，并把已签名的主程序与安装包同步到 `release/`。构建阶段通过 `bundle.windows.signCommand` 调用 `scripts/sign-windows.ps1`，为打进安装包的主程序、NSIS 安装包、卸载程序及打包用插件添加 SHA-256 Authenticode 签名。签名依赖 Windows SDK 的 `signtool.exe`（自动查找，也可用 `JIANPI_SIGNTOOL_PATH` 指定）。
+
+> Tauri 2.13 打包后会把 `target/release/jian-pi.exe` 还原成未签名版本，所以单独执行 `npm run tauri build` 时只有安装包处于已签名状态；发布请用 `npm run release`。
+
+本地开发证书位于当前用户证书存储 `Cert:\CurrentUser\My`（`CN=JianPi Local Signing`），私钥不可导出，也不会进入仓库。新机器首次构建前执行一次：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\new-jianpi-dev-cert.ps1
+npm run release
+```
+
+这是自签名证书，不受 Windows 信任；其他机器打开仍会显示“未知发布者”，不能消除 SmartScreen 提示。正式分发需安装 CA 签发的代码签名证书（含私钥），并设置 `JIANPI_SIGN_THUMBPRINT` 为当前用户或本机个人证书存储中的 SHA-1 指纹；非自签名证书默认使用 `http://timestamp.digicert.com` 时间戳，可用 `JIANPI_SIGN_TIMESTAMP_URL` 覆盖。没有可用证书时构建会直接失败。
 
 ## 绿色版
 

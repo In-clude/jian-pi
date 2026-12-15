@@ -1,0 +1,63 @@
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+process.chdir(root);
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { cwd: root, stdio: 'inherit', ...options });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+if (process.platform !== 'win32') {
+  throw new Error('Signed release builds are only configured for Windows.');
+}
+
+const tauriCli = join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+if (!existsSync(tauriCli)) {
+  throw new Error('Tauri CLI not found. Run npm install first.');
+}
+
+run(process.execPath, [tauriCli, 'build', ...process.argv.slice(2)]);
+
+const config = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+const standalone = join(root, 'src-tauri', 'target', 'release', 'jian-pi.exe');
+const nsisDir = join(root, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
+const installerPrefix = `${config.productName}_${config.version}_`;
+const installers = existsSync(nsisDir)
+  ? readdirSync(nsisDir).filter((name) => name.startsWith(installerPrefix) && name.endsWith('-setup.exe'))
+  : [];
+
+if (!existsSync(standalone)) {
+  throw new Error(`Standalone binary not found: ${standalone}`);
+}
+if (installers.length !== 1) {
+  throw new Error(`Expected one ${installerPrefix}*-setup.exe in ${nsisDir}, found ${installers.length}.`);
+}
+const installer = join(nsisDir, installers[0]);
+
+// Tauri restores the standalone binary to its unsigned form after bundling; sign that copy too.
+run('powershell.exe', [
+  '-NoProfile',
+  '-NonInteractive',
+  '-ExecutionPolicy',
+  'Bypass',
+  '-File',
+  join(root, 'scripts', 'sign-windows.ps1'),
+  standalone,
+]);
+
+const releaseDir = join(root, 'release');
+mkdirSync(releaseDir, { recursive: true });
+const releaseExe = join(releaseDir, 'jian-pi.exe');
+const releaseInstaller = join(releaseDir, installers[0]);
+copyFileSync(standalone, releaseExe);
+copyFileSync(installer, releaseInstaller);
+
+const mib = (file) => (statSync(file).size / 1024 / 1024).toFixed(2);
+console.log('Signed release artifacts are ready:');
+console.log(`  ${releaseExe} (${mib(releaseExe)} MiB)`);
+console.log(`  ${releaseInstaller} (${mib(releaseInstaller)} MiB)`);
