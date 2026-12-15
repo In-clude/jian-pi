@@ -32,6 +32,8 @@ export function ChatHeader({ orb }: { orb: OrbState }) {
       </div>
       <button
         class="icon-btn"
+        type="button"
+        aria-label="最小化"
         title="最小化"
         onClick={() => {
           void call("app_minimize").catch(() => undefined);
@@ -41,12 +43,37 @@ export function ChatHeader({ orb }: { orb: OrbState }) {
       </button>
       <button
         class="icon-btn close"
+        type="button"
+        aria-label={trayAvailable.value ? "隐藏到托盘" : "最小化"}
         title={trayAvailable.value ? "隐藏到托盘" : `最小化（${trayDetail.value || "托盘不可用"}）`}
         onClick={() => {
           void call("app_hide").catch(() => undefined);
         }}
       >
         ×
+      </button>
+      <button
+        class="icon-btn quit"
+        type="button"
+        aria-label="退出简 Pi"
+        title="退出简 Pi（彻底关闭程序）"
+        onClick={() => {
+          void call("app_quit").catch(() => undefined);
+        }}
+      >
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+          aria-hidden="true"
+        >
+          <path d="M12 2v10" />
+          <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+        </svg>
       </button>
     </header>
   );

@@ -145,7 +145,8 @@ textarea {
   background: rgba(56, 189, 248, 0.08);
 }
 
-.icon-btn.close:hover {
+.icon-btn.close:hover,
+.icon-btn.quit:hover {
   color: var(--danger);
   border-color: rgba(251, 113, 133, 0.5);
   background: rgba(251, 113, 133, 0.08);
