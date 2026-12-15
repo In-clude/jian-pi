@@ -275,6 +275,46 @@ pub async fn pi_cli_run(
 }
 
 #[tauri::command]
+pub fn shell_open(url: String) -> Result<(), String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    let allowed = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme));
+    if !allowed || url.len() > 4096 || url.chars().any(char::is_control) {
+        return Err("只允许打开 http/https/mailto 链接".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let operation = crate::win_api::wide("open");
+        let target = crate::win_api::wide(url);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            return Err("系统未能打开这个链接".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("当前平台不支持打开链接".into())
+    }
+}
+
+#[tauri::command]
 pub async fn app_quit(app: AppHandle, rt: Rt<'_>) -> Result<(), String> {
     rt.stop().await.ok();
     app.exit(0);

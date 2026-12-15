@@ -104,6 +104,12 @@ mod win_api {
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+
+    /// UTF-16 with a trailing NUL for Win32 APIs.
+    pub fn wide(value: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(value).encode_wide().chain(Some(0)).collect()
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -259,6 +265,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::app_hide,
             commands::ui_set_scale,
             commands::pi_cli_run,
+            commands::shell_open,
             commands::app_quit,
         ])
         .run(tauri::generate_context!())

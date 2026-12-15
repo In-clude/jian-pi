@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChatMessage } from "../types";
+import { Markdown } from "./Markdown";
 
 export function ThinkingView({
   text,
@@ -44,6 +45,9 @@ export function MessageView({
       <div class="msg-body">
         {message.blocks.map((block, i) => {
           if (block.kind === "text") {
+            if (message.role === "assistant") {
+              return <Markdown key={i} text={block.text} />;
+            }
             return (
               <div key={i} class="text-block">
                 {block.text}

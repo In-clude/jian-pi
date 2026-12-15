@@ -16,6 +16,7 @@ Pi 核心 + Tauri 2 + Preact 的轻量桌面 Agent。当前处于 **Phase 0 / Ph
 
 - Tauri 2 单窗口（无系统标题栏）+ Preact 单对话框
 - 圆球状态组件、思考折叠组件、工具卡片
+- 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
