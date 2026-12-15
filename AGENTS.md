@@ -114,7 +114,8 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - 命令：`prompt`、`steer`、`follow_up`、`abort`、`clear_queue`、`new_session`、`get_state`、`get_messages`、`get_available_models`、`set_model`、`set_thinking_level`、`get_commands`、`bash`、`compact`、`export_html` 等
 - 忙碌时发送消息要使用 `streamingBehavior: "steer" | "followUp"`，不要并发乱发
 - `extension_ui_request` 目前自动取消；做审批卡片时要回复 `{ type: "extension_ui_response", id, ... }`
-- 启动时从 keyring 注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY`；不要把 key 写到命令行参数
+- 启动时从 keyring 注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`；不要把 key 写到命令行参数
+- OpenCode Zen（`opencode`）与 OpenCode Go（`opencode-go`）在 Pi 里共用 `OPENCODE_API_KEY`，两个 `/key` 入口都存到 keyring 的 `provider/opencode`，后设置的覆盖先设置的
 - `pi_cli_run` 必须显式传 `--agent-dir <root>/agent`，否则 Pi 会去写默认 `~/.pi` 并失败
 
 修改 Pi 协议相关代码后，至少验证一次真实的 `agent_start` + `get_state` + 一条命令响应。

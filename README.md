@@ -20,7 +20,7 @@ Pi 核心 + Tauri 2 + Preact 的轻量桌面 Agent。当前处于 **Phase 0 / Ph
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
-- 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` 等环境变量
+- 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
 - 测试：8 个前端单元测试通过；`cargo check` 通过；NSIS 安装包构建通过
 
 ## 未完成（按计划）
@@ -52,7 +52,8 @@ npm run tauri dev
 ## 快捷键与常用命令
 
 - `/`：命令菜单；`↑/↓` 选择，`Enter` 执行/补全，`Esc` 关闭
-- `/key deepseek`：设置 API Key（保存到凭据管理器并重启 Pi）
+- `/key <provider>`：设置 API Key（掩码输入，保存到凭据管理器并重启 Pi）。可用 `deepseek`、`openai`、`anthropic`、`openrouter`、`gemini`、`opencode`、`opencode-go`
+  - OpenCode Zen（`opencode`）与 OpenCode Go（`opencode-go`）在 Pi 中共用 `OPENCODE_API_KEY`，两个入口保存的是同一份凭据 `provider/opencode`，后设置的会覆盖先设置的
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
 - `/doctor`：查看数据目录、Pi 路径、运行状态与配置
 - `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭

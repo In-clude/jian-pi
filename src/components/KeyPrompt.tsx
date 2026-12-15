@@ -24,7 +24,9 @@ export function KeyPrompt() {
     if (!value.trim() || busy) return;
     setBusy(true);
     try {
-      await call("secret_set", { name: `provider/${provider}`, value: value.trim() });
+      // Pi 对 OpenCode Zen 和 Go 只认 OPENCODE_API_KEY，两个入口存同一份凭据，后设置的覆盖先设置的。
+      const secretName = provider === "opencode-go" ? "provider/opencode" : `provider/${provider}`;
+      await call("secret_set", { name: secretName, value: value.trim() });
       await call("agent_restart").catch(() => undefined);
       appendSystem(`已保存 ${provider} 的 API Key（重启 Pi 后生效）。`, "密钥");
       keyPrompt.value = null;

@@ -325,7 +325,10 @@ export function App() {
       case "key": {
         const provider = args.trim();
         if (!provider) {
-          appendSystem("用法：/key <provider>，例如 /key deepseek", "密钥");
+          appendSystem(
+            "用法：/key <provider>\n可用：deepseek、openai、anthropic、openrouter、gemini、opencode、opencode-go",
+            "密钥",
+          );
           return;
         }
         keyPrompt.value = provider;

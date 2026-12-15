@@ -154,6 +154,8 @@ impl Runtime {
             ("ANTHROPIC_API_KEY", "provider/anthropic"),
             ("OPENROUTER_API_KEY", "provider/openrouter"),
             ("GEMINI_API_KEY", "provider/gemini"),
+            // Pi 对 OpenCode Zen 和 Go 都只认 OPENCODE_API_KEY，所以两个 /key 入口共用这一条凭据。
+            ("OPENCODE_API_KEY", "provider/opencode"),
         ] {
             if let Ok(key) = crate::secrets::get(secret_name) {
                 if !key.trim().is_empty() {
