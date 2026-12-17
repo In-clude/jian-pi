@@ -144,8 +144,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            version: 1,
-            core: "pi".into(),
+            version: 2,
+            core: "gaiacpp".into(),
             pi: PiConfig::default(),
             gaiacpp: GaiaCppConfig::default(),
             agent: AgentConfig::default(),
@@ -220,12 +220,19 @@ pub fn load(root: &Path) -> AppConfig {
                 tracing::warn!("failed to parse config: {e}");
                 AppConfig::default()
             });
+            // v1 保存时总把旧默认值 "pi" 写进配置；升级到 v2 时一次性迁移到新的默认 gaiacpp。
+            if cfg.version < 2 {
+                cfg.version = 2;
+                if cfg.core.trim() == "pi" || cfg.core.trim().is_empty() {
+                    cfg.core = "gaiacpp".into();
+                }
+            }
             if cfg.core.trim() != "pi" && cfg.core.trim() != "gaiacpp" {
                 tracing::warn!(
-                    "unknown core {:?} in config; falling back to pi",
+                    "unknown core {:?} in config; falling back to gaiacpp",
                     cfg.core
                 );
-                cfg.core = "pi".into();
+                cfg.core = "gaiacpp".into();
             } else {
                 cfg.core = cfg.core.trim().to_string();
             }
@@ -304,13 +311,16 @@ mod tests {
     fn autostart_defaults_to_disabled() {
         assert!(!SystemConfig::default().autostart);
         assert!(!AppConfig::default().system.autostart);
+        assert_eq!(AppConfig::default().core, "gaiacpp");
 
         let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
         assert!(!cfg.system.autostart);
+        assert_eq!(cfg.core, "gaiacpp");
+        assert_eq!(cfg.version, 2);
     }
 
     #[test]
-    fn core_defaults_to_pi_and_gaiacpp_fields_are_independent() {
+    fn core_defaults_to_gaiacpp_and_fields_are_independent() {
         let cfg: AppConfig = serde_json::from_str(
             r#"{"core":"gaiacpp","agent":{"sessionId":"pi-session","workspace":"pi-work","defaultModel":"pi-model"},"gaiacpp":{"model":"deepseek-chat","workspace":"gaia-work"}}"#,
         )
@@ -330,6 +340,39 @@ mod tests {
         let mut bad = AppConfig::default();
         bad.core = "unknown".into();
         assert!(bad.normalize_core().is_err());
+    }
+
+    #[test]
+    fn v1_pi_config_migrates_once_to_new_default_core() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("jianpi-config-migrate-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir_all(&dir.0).expect("create temp config dir");
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":1,"core":"pi","agent":{"sessionId":"keep-me"}}"#,
+        )
+        .expect("write v1 config");
+        let loaded = load(&dir.0);
+        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.core, "gaiacpp");
+        assert_eq!(loaded.agent.session_id, "keep-me");
+
+        // v2 中显式选择 pi 不再被迁移覆盖。
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":2,"core":"pi","agent":{"sessionId":"keep-me"}}"#,
+        )
+        .expect("write v2 config");
+        assert_eq!(load(&dir.0).core, "pi");
     }
 
     #[test]

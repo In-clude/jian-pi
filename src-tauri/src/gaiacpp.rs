@@ -21,6 +21,9 @@ const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const STDERR_TAIL_LINES: usize = 12;
+pub const BUNDLED_GAIACPP_VERSION: &str = "0.28.0";
+// 随主程序内置 gaiacpp v0.28.0（Windows x64）；首次使用时解压到数据目录，安装包与绿色版都无需另带文件。
+const BUNDLED_GAIACPP: &[u8] = include_bytes!("../resources/gaiacpp.exe");
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1145,37 +1148,89 @@ async fn probe_version(program: &str, prefix_args: &[String]) -> Result<String, 
     Ok(text)
 }
 
-pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<GaiaCppLocation, String> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if !cfg.gaiacpp.binary.trim().is_empty() {
-        candidates.push(PathBuf::from(cfg.gaiacpp.binary.trim()));
-    }
-    if let Ok(path) = std::env::var("JIANPI_GAIACPP_BIN") {
-        if !path.trim().is_empty() {
-            candidates.push(PathBuf::from(path.trim()));
+fn bundled_gaiacpp_path(root: &Path) -> PathBuf {
+    root.join("runtime")
+        .join("gaiacpp")
+        .join(BUNDLED_GAIACPP_VERSION)
+        .join("gaiacpp.exe")
+}
+
+fn ensure_bundled_gaiacpp(root: &Path) -> Result<PathBuf, String> {
+    let dest = bundled_gaiacpp_path(root);
+    if let Ok(meta) = std::fs::metadata(&dest) {
+        if meta.len() == BUNDLED_GAIACPP.len() as u64 {
+            return Ok(dest);
         }
     }
+    let dir = dest.parent().ok_or("内置 gaiacpp 目标路径无效")?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("无法创建内置 gaiacpp 目录（{}）：{e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        "gaiacpp.exe.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(e) = std::fs::write(&tmp, BUNDLED_GAIACPP) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法写出内置 gaiacpp：{e}"));
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法启用内置 gaiacpp（{}）：{e}", dest.display()));
+    }
+    Ok(dest)
+}
+
+pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<GaiaCppLocation, String> {
+    // (候选路径, 是否用户显式指定)；显式路径版本不匹配时直接报错，不静默回退到内置版本。
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let configured = cfg.gaiacpp.binary.trim();
+    if !configured.is_empty() {
+        candidates.push((PathBuf::from(configured), true));
+    }
+    let env_override = std::env::var("JIANPI_GAIACPP_BIN")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(path) = &env_override {
+        candidates.push((PathBuf::from(path), true));
+    }
     let expected_version = cfg.gaiacpp.managed_version.trim().to_string();
-    if !expected_version.is_empty() {
-        candidates.push(
-            root.join("runtime")
-                .join("gaiacpp")
-                .join(&expected_version)
-                .join("gaiacpp.exe"),
-        );
+    let mut bundled_error: Option<String> = None;
+    if configured.is_empty() && env_override.is_none() {
+        match ensure_bundled_gaiacpp(root) {
+            Ok(path) => candidates.push((path, false)),
+            Err(e) => bundled_error = Some(e),
+        }
+    }
+    let managed = if !expected_version.is_empty() {
+        root.join("runtime")
+            .join("gaiacpp")
+            .join(&expected_version)
+            .join("gaiacpp.exe")
     } else {
-        candidates.push(root.join("runtime").join("gaiacpp").join("gaiacpp.exe"));
+        root.join("runtime").join("gaiacpp").join("gaiacpp.exe")
+    };
+    if !candidates.iter().any(|(p, _)| p == &managed) {
+        candidates.push((managed, false));
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             for name in ["gaiacpp.exe", "gaiacpp.cmd", "gaiacpp.bat"] {
-                candidates.push(dir.join(name));
+                let candidate = dir.join(name);
+                if !candidates.iter().any(|(p, _)| p == &candidate) {
+                    candidates.push((candidate, false));
+                }
             }
         }
     }
 
     let mut last_error: Option<String> = None;
-    for path in candidates {
+    let mut mismatch_error: Option<String> = None;
+    for (path, explicit) in candidates {
         if !path.is_file() {
             continue;
         }
@@ -1206,10 +1261,15 @@ pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<GaiaCppLocation, Str
         };
         if !expected_version.is_empty() && !version_matches(&output, &expected_version) {
             let actual = version_value(&output);
-            return Err(format!(
+            let err = format!(
                 "gaiacpp 版本不匹配：期望 {expected_version}，实际 {actual}（{}）。请更新 gaiacpp.managedVersion 或指定匹配的二进制",
                 path.display()
-            ));
+            );
+            if explicit {
+                return Err(err);
+            }
+            mismatch_error = Some(err);
+            continue;
         }
         let version = version_value(&output);
         return Ok(GaiaCppLocation {
@@ -1221,21 +1281,20 @@ pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<GaiaCppLocation, Str
         });
     }
 
+    if let Some(err) = mismatch_error {
+        return Err(err);
+    }
     let suffix = last_error
+        .or(bundled_error)
         .map(|e| format!("（最后错误：{e}）"))
         .unwrap_or_default();
+    let expected_note = if expected_version.is_empty() {
+        BUNDLED_GAIACPP_VERSION.to_string()
+    } else {
+        expected_version
+    };
     Err(format!(
-        "未找到 gaiacpp。请安装 {expected_note} 并放到数据目录 runtime/gaiacpp/{ver}/gaiacpp.exe，或在 config.json 设置 gaiacpp.binary / 环境变量 JIANPI_GAIACPP_BIN{suffix}",
-        expected_note = if expected_version.is_empty() {
-            "gaiacpp".to_string()
-        } else {
-            format!("gaiacpp {expected_version}")
-        },
-        ver = if expected_version.is_empty() {
-            "<version>"
-        } else {
-            expected_version.as_str()
-        },
+        "未找到可用的 gaiacpp {expected_note}（内置 {BUNDLED_GAIACPP_VERSION} 解压失败或版本不匹配），且未找到外部二进制。可在 config.json 设置 gaiacpp.binary / 环境变量 JIANPI_GAIACPP_BIN{suffix}"
     ))
 }
 
@@ -1491,6 +1550,38 @@ rl.on("close", () => {
         assert!(version_matches("v0.28.0", "0.28.0"));
         assert!(!version_matches("gaiacpp 0.28.01", "0.28.0"));
         assert_eq!(version_value("gaiacpp 0.28.0"), "0.28.0");
+    }
+
+    #[test]
+    fn bundled_gaiacpp_is_the_expected_v0280_windows_binary() {
+        assert_eq!(BUNDLED_GAIACPP_VERSION, "0.28.0");
+        assert_eq!(BUNDLED_GAIACPP.len(), 14_466_048);
+        assert!(BUNDLED_GAIACPP.starts_with(b"MZ"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bundled_gaiacpp_extracts_to_managed_path_and_probes_version() {
+        let root = temp_dir("bundled");
+        let _cleanup = Cleanup(root.clone());
+        let path = ensure_bundled_gaiacpp(&root).expect("extract bundled gaiacpp");
+        assert_eq!(
+            path,
+            root.join("runtime")
+                .join("gaiacpp")
+                .join("0.28.0")
+                .join("gaiacpp.exe")
+        );
+        assert_eq!(
+            fs::metadata(&path).expect("extracted metadata").len() as usize,
+            BUNDLED_GAIACPP.len()
+        );
+        let output = probe_version(path.to_str().unwrap(), &[])
+            .await
+            .expect("bundled gaiacpp --version");
+        assert!(version_matches(&output, "0.28.0"));
+        // 已存在且大小一致时直接复用，不会每次重写 14 MB。
+        assert_eq!(ensure_bundled_gaiacpp(&root).unwrap(), path);
     }
 
     #[tokio::test]

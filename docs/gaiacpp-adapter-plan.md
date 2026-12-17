@@ -1,10 +1,10 @@
 # Phase 1.5：gaiacpp 可选内核适配
 
-状态：**协议验证尖刺已通过（2026-12-17）；宿主 / 协议 / 审批 / 命令适配已实现（2026-12-17），假子进程测试与真实 gaiacpp v0.28.0 二进制 + 本地 OpenAI 兼容 mock 冒烟通过；真实 DeepSeek 端到端验收因当前环境未配置 DeepSeek Key 尚未复跑。Pi 仍是默认内核。**
+状态：**协议验证尖刺已通过（2026-12-17）；宿主 / 协议 / 审批 / 命令适配已实现（2026-12-17），假子进程测试与真实 gaiacpp v0.28.0 二进制 + 本地 OpenAI 兼容 mock 冒烟通过；真实 DeepSeek 端到端验收因当前环境未配置 DeepSeek Key 尚未复跑。按用户后续要求，gaiacpp 已内置并设为默认内核，Pi 保留为可选内核。**
 
 目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
-`gaiacpp` 作为可选内核，验证它能否替代 Pi 的 RPC 内核。本阶段结束后 Pi 仍是默认内核；
-验收通过前不删除 Pi 路径，也不把 gaiacpp 能力写进 README 的“已完成”。
+`gaiacpp` 作为可选内核并完成验证，保留 Pi RPC 路径作为可选内核。当前按用户要求已将
+gaiacpp 设为默认内核并内置 v0.28.0 二进制。
 
 ## 基线与依据
 
@@ -51,10 +51,11 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
 
 - Rust 独立模块 `src-tauri/src/gaiacpp.rs`：启动参数、`GAIA_HOME` 独立目录、密钥仅环境注入、8 MB 有界 JSONL 行读取、`status` 就绪握手、query 串行、并发 `cancel`、`needs_confirmation` 待审批表与 5 分钟宿主超时（发送 `timeout` 拒绝）、`final`/`error`/退出清理、超长行与异常退出落 Failed；`runtime.rs` 保留 Pi 实现并按 `core` 门面分发；`core` 可以在 Pi 模式下用 `/set core gaiacpp` 后 `/reload` 切换，gaiacpp 模式不开放 `/set`，切回 Pi 修改 `config.json` 后重启。
 - 前端 `src/agent.ts` / `src/components/Transcript.tsx`：gaiacpp 事件映射、按工具名归并 `tool_call`/`tool_result`、审批卡片（允许一次 / 拒绝 / 本次会话始终允许，无 `always_scope` 时禁用始终允许）、`approval_resolved` 状态、`answer_check` 撤回重写、错误/退出收尾；gaiacpp 显示历史存 `localStorage`（`jianpi.gaiacpp.history.v1`），不调用 `get_messages`；gaiacpp 模式命令门控，其余命令显示“gaiacpp 内核不支持”。
-- 配置：顶层 `core: "pi" | "gaiacpp"`（默认 `pi`），独立 `gaiacpp` 段（`binary`、`managedVersion`、`provider`、`model`、`baseUrl`、`workspace`、`ctxSize`、`maxTokens`、`effort`），不覆盖 Pi 的 `agent.sessionId` 等字段。二进制查找顺序：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；启动前 `--version` 校验。
-- 测试：前端 25 个单元测试（新增 9 个 gaiacpp 事件/工具归并/审批/命令门控）；Rust 13 个测试（新增配置、启动参数、版本校验、以及假子进程覆盖流式/模型切换/`clear_history`/审批 allow|deny|always|timeout/取消/错误轮次/启动失败/启动超时/异常退出/超长行）；真实二进制冒烟由 `JIANPI_GAIACPP_REAL_SMOKE=1` 开启，已用官方 `gaiacpp-windows-x64.exe`（SHA-256 `5ba83ded…8d3f2`，14,466,048 字节）对 `JIANPI_GAIACPP_SMOKE_BASE_URL` 指向的本地 OpenAI 兼容 mock 验证 `GET /v1/models` + `POST /v1/chat/completions` 流式回答 `OK`，并确认写入的是 `<JIANPI_HOME>/gaiacpp/home`；真实 DeepSeek 多轮、真实文件写入审批拒绝/允许、429/网络重试仍未复跑。
+- 配置：顶层 `core: "pi" | "gaiacpp"`（默认 `gaiacpp`；v1 旧配置里的 `pi` 一次性迁移），独立 `gaiacpp` 段（`binary`、`managedVersion`、`provider`、`model`、`baseUrl`、`workspace`、`ctxSize`、`maxTokens`、`effort`），不覆盖 Pi 的 `agent.sessionId` 等字段。二进制优先级：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；启动前 `--version` 校验。
+- 测试：前端 25 个单元测试（新增 9 个 gaiacpp 事件/工具归并/审批/命令门控）；Rust 16 个测试（新增配置、启动参数、版本校验、内置二进制解压与版本探针、v1 默认内核迁移，以及假子进程覆盖流式/模型切换/`clear_history`/审批 allow|deny|always|timeout/取消/错误轮次/启动失败/启动超时/异常退出/超长行）；真实二进制冒烟由 `JIANPI_GAIACPP_REAL_SMOKE=1` 开启，已用官方 `gaiacpp-windows-x64.exe`（SHA-256 `5ba83ded…8d3f2`，14,466,048 字节）对 `JIANPI_GAIACPP_SMOKE_BASE_URL` 指向的本地 OpenAI 兼容 mock 验证 `GET /v1/models` + `POST /v1/chat/completions` 流式回答 `OK`，并确认写入的是 `<JIANPI_HOME>/gaiacpp/home`；真实 DeepSeek 多轮、真实文件写入审批拒绝/允许、429/网络重试仍未复跑。
 - 开发模式实测：`npm run tauri dev` 默认 Pi 模式下窗口打开、状态“就绪 / Pi 核心已就绪”；切到 gaiacpp 模式后窗口显示“就绪 / gaiacpp 核心已就绪”，普通消息可流式显示；用真实 gaiacpp v0.28.0 + 本地 mock 模型触发 `file_write` 审批卡片：点“允许一次”后 `allowed.txt` 落盘且卡片变“已允许一次”，点“拒绝”后目标文件未创建且卡片显示“已拒绝”；审批期间 gaiacpp 进程工作集约 13.8 MB。该 UI 实测用的是本地 mock 模型，不是 DeepSeek。
-- 分发决策：本阶段不把 gaiacpp 打进安装包，不自动下载；用户自行提供二进制（配置路径 / 数据目录托管路径 / PATH）。需要先用真实 DeepSeek 完成审批与长程验收，再决定是否把默认内核切到 gaiacpp。
+- 分发与默认内核（2026-12-17 用户要求更新）：`src-tauri/resources/gaiacpp.exe`（v0.28.0，SHA-256 `5ba83ded…8d3f2`，MIT）通过 `include_bytes!` 编进 `jian-pi.exe`，首次使用解压到 `<数据目录>/runtime/gaiacpp/0.28.0/gaiacpp.exe`；仍可用配置/环境变量覆盖。`core` 默认改为 `gaiacpp`，Pi 保留为可选内核；真实 DeepSeek 端到端验收仍待有 Key 的环境复跑。
+- 内置后验证：开发模式在全新数据目录、配置未写 `core` 且未设置 `JIANPI_GAIACPP_BIN` 时，gaiacpp 自动从内置二进制解压（SHA-256 与内置一致）并以默认内核进入“就绪”，本地 mock 下消息流式返回 `OK`；`npm run release` 已重新签名构建：`release/jian-pi.exe` 25.99 MiB、安装包 7.03 MiB（原 12.1 MB / 2.50 MiB），发布程序已确认无构建账户 `.cargo` 路径且包含 `C:\cargo\registry\src`。
 
 ## 工作项
 
@@ -73,7 +74,7 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
 ### 2. 宿主适配层
 
 - 在 Rust 宿主中新增独立的 gaiacpp runtime 模块，保留现有 Pi 实现；用配置项
-  `core = "pi" | "gaiacpp"` 选择，默认 `pi`。两种内核不能在同一会话里混用。
+  `core = "pi" | "gaiacpp"` 选择，默认 `gaiacpp`。两种内核不能在同一会话里混用。
 - 启动参数：`--stdio --cwd <workspace>`、`--base-url https://api.deepseek.com/v1`
   （必须以 `/v1` 结尾，否则会被改写成 `/api/v1`）、`--api-key-env`、`--ctx-size`、
   `--native-tools always`（`auto` 对未知的 DeepSeek 模型会退回文本 JSON 工具协议）；
