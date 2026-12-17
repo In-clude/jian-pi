@@ -1947,6 +1947,7 @@ rl.on("close", () => {
         assert!(args
             .windows(2)
             .any(|w| w == ["--api-key-env", "OPENCODE_API_KEY"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
 
         cfg.model = "deepseek-v4-pro".into();
         let args = build_args(&cfg, Path::new("C:\\work"), "OPENCODE_API_KEY").unwrap();

@@ -33,7 +33,7 @@ pub struct GaiaCppConfig {
     pub workspace: String,
     pub ctx_size: u32,
     pub max_tokens: u32,
-    /// 为空时不传 `--effort`；非空时只在启动参数里应用（修改后需重启内核）。
+    /// 默认 high；显式清空时不传 `--effort`；修改后需重启内核。
     pub effort: String,
 }
 
@@ -48,7 +48,7 @@ impl Default for GaiaCppConfig {
             workspace: String::new(),
             ctx_size: 131072,
             max_tokens: 8192,
-            effort: String::new(),
+            effort: "high".into(),
         }
     }
 }
@@ -204,7 +204,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
             core: "gaiacpp".into(),
             pi: PiConfig::default(),
             gaiacpp: GaiaCppConfig::default(),
@@ -285,6 +285,13 @@ pub fn load(root: &Path) -> AppConfig {
                 cfg.version = 2;
                 if cfg.core.trim() == "pi" || cfg.core.trim().is_empty() {
                     cfg.core = "gaiacpp".into();
+                }
+            }
+            // v2 及以前的默认 effort 是空；v3 起默认 high。
+            if cfg.version < 3 {
+                cfg.version = 3;
+                if cfg.gaiacpp.effort.trim().is_empty() {
+                    cfg.gaiacpp.effort = "high".into();
                 }
             }
             if cfg.core.trim() != "pi" && cfg.core.trim() != "gaiacpp" {
@@ -376,7 +383,8 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
         assert!(!cfg.system.autostart);
         assert_eq!(cfg.core, "gaiacpp");
-        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.gaiacpp.effort, "high");
     }
 
     #[test]
@@ -422,17 +430,30 @@ mod tests {
         )
         .expect("write v1 config");
         let loaded = load(&dir.0);
-        assert_eq!(loaded.version, 2);
+        assert_eq!(loaded.version, 3);
         assert_eq!(loaded.core, "gaiacpp");
         assert_eq!(loaded.agent.session_id, "keep-me");
+        assert_eq!(loaded.gaiacpp.effort, "high");
 
         // v2 中显式选择 pi 不再被迁移覆盖。
         fs::write(
             config_path(&dir.0),
-            r#"{"version":2,"core":"pi","agent":{"sessionId":"keep-me"}}"#,
+            r#"{"version":2,"core":"pi","agent":{"sessionId":"keep-me"},"gaiacpp":{"effort":""}}"#,
         )
         .expect("write v2 config");
-        assert_eq!(load(&dir.0).core, "pi");
+        let loaded_v2 = load(&dir.0);
+        assert_eq!(loaded_v2.core, "pi");
+        assert_eq!(loaded_v2.version, 3);
+        assert_eq!(loaded_v2.gaiacpp.effort, "high");
+
+        // v3 里显式清空 effort 仍可用于关闭 --effort。
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":3,"core":"gaiacpp","gaiacpp":{"effort":""}}"#,
+        )
+        .expect("write v3 config");
+        let loaded_v3 = load(&dir.0);
+        assert_eq!(loaded_v3.gaiacpp.effort, "");
     }
 
     #[test]

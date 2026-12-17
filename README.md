@@ -75,15 +75,15 @@ npm run tauri dev
     "workspace": "",
     "ctxSize": 131072,
     "maxTokens": 8192,
-    "effort": ""
+    "effort": "high"
   }
 }
 ```
 
 - 二进制优先级：`gaiacpp.binary` → 环境变量 `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<数据目录>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → `PATH`；启动前用 `--version` 校验 `managedVersion`
-- 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`（`effort` 非空时追加 `--effort`）；不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`（默认追加 `--effort high`；把 `effort` 设为空字符串则不传）；不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
 - 密钥仍存 Windows 凭据管理器：先用 `/key deepseek` 设置（或设置环境变量 `DEEPSEEK_API_KEY`），只注入子进程环境；`GAIA_HOME` 固定在 `<数据目录>/gaiacpp/home`，不读写 `~/.gaia`
-- `baseUrl` 必须以 `/v1` 结尾；`effort` 通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
+- `baseUrl` 必须以 `/v1` 结尾；`effort` 默认 `high`，通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
 - gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
 - `/provider`：查看/切换 gaiacpp provider；`/provider opencode-go` 使用 `https://opencode.ai/inference/go/openai/v1` 与默认模型 `deepseek-v4.1-flash`，`/provider opencode-go deepseek-v4-pro` 可指定模型；`/model opencode-go/<id>` 等价于切 provider + 模型（会重启 gaiacpp 并重置上下文）。gaiacpp 不原生支持自定义 header，宿主为 OpenCode（Go / Zen）启动 127.0.0.1 临时代理，转发请求并注入 `x-opencode-session`，不记录 Authorization/Key
 - `/model <id>` 在当前 provider 内发送 `"/model <id>"` 并在成功后写回 `gaiacpp.model`；`/model`（或 `/models`）发送 `"/model"` 列举。中断用 `/abort`，不支持 steer / follow-up
@@ -113,7 +113,7 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`（27.95 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`（27.96 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
 - 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.53 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
 

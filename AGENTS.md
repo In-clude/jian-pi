@@ -141,7 +141,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 ### gaiacpp `--stdio`
 
-- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`；`gaiacpp.effort` 非空时加 `--effort <word>`。`baseUrl` 必须以 `/v1` 结尾
+- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（显式清空则不传）。`baseUrl` 必须以 `/v1` 结尾
 - 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
 - 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.0 二进制在首次使用时从主程序解压到托管路径，不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
 - stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
