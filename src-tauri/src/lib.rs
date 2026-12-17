@@ -6,6 +6,7 @@ mod integrity;
 mod runtime;
 mod secrets;
 mod tray;
+mod voice;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -256,6 +257,10 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_tool_decision,
             commands::agent_gaiacpp_set_provider,
             commands::agent_compact,
+            commands::voice_status,
+            commands::voice_transcribe,
+            commands::voice_tts,
+            commands::voice_probe,
             commands::config_get,
             commands::config_set,
             commands::secret_set,

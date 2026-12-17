@@ -143,6 +143,50 @@ pub async fn agent_compact(rt: Rt<'_>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn voice_status(rt: Rt<'_>) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    Ok(crate::voice::status(&cfg.voice))
+}
+
+#[tauri::command]
+pub async fn voice_transcribe(rt: Rt<'_>, audio_base64: String) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    let audio = crate::voice::decode_base64(&audio_base64)?;
+    let key = crate::voice::api_key()?;
+    let result =
+        crate::voice::transcribe(&cfg.voice.effective_base_url(), &key, &audio).await?;
+    Ok(json!({
+        "text": result.text,
+        "durationMs": result.duration_ms,
+    }))
+}
+
+#[tauri::command]
+pub async fn voice_tts(
+    rt: Rt<'_>,
+    text: String,
+    voice: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let cfg = rt.config().await;
+    let key = crate::voice::api_key()?;
+    let voice = voice.unwrap_or_else(|| cfg.voice.effective_voice().to_string());
+    let bytes = crate::voice::synthesize(
+        &cfg.voice.effective_base_url(),
+        &key,
+        &text,
+        &voice,
+    )
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn voice_probe(rt: Rt<'_>, live: Option<bool>) -> Result<Value, String> {
+    let cfg = rt.config().await;
+    crate::voice::probe(&cfg.voice, live.unwrap_or(false)).await
+}
+
+#[tauri::command]
 pub async fn config_get(rt: Rt<'_>) -> Result<AppConfig, String> {
     Ok(rt.config().await)
 }

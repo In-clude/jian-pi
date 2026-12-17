@@ -9,12 +9,13 @@ import {
   dynamicCommands,
   messages,
   nextId,
-  orbState,
   runtimeDetail,
   runtimeState,
+  setOrb,
   trayAvailable,
   trayDetail,
 } from "./store";
+import { applyVoiceConfig, disposeVoice, maybeSpeakAssistantReply, stopSpeaking } from "./voice";
 import type {
   ApprovalBlock,
   ApprovalDecision,
@@ -627,11 +628,12 @@ export function handlePiEvent(payload: unknown): void {
 
   switch (type) {
     case "agent_start":
-      orbState.value = "thinking";
+      setOrb("thinking");
       return;
     case "agent_settled":
       finalizeStreaming();
-      orbState.value = "idle";
+      setOrb("idle");
+      if (event.aborted !== true) void maybeSpeakAssistantReply();
       return;
     case "turn_start":
       return;
@@ -768,13 +770,13 @@ export function handleGaiaEvent(payload: unknown): void {
     case "token": {
       const id = ensureAssistant();
       appendText(id, str(event.delta));
-      orbState.value = "thinking";
+      setOrb("thinking");
       return;
     }
     case "tool_call": {
       const idHint = str(event.id) || str(event.call_id) || str(event.tool_call_id);
       addGaiaTool(idHint || nextId("tool"), str(event.tool, "tool"), event.args);
-      orbState.value = "thinking";
+      setOrb("thinking");
       return;
     }
     case "tool_result": {
@@ -784,7 +786,7 @@ export function handleGaiaEvent(payload: unknown): void {
     }
     case "needs_confirmation": {
       addGaiaApproval(event);
-      orbState.value = "thinking";
+      setOrb("thinking");
       return;
     }
     case "approval_resolved": {
@@ -811,7 +813,8 @@ export function handleGaiaEvent(payload: unknown): void {
         if (answer && !hasText) appendText(id, answer);
       }
       finalizeStreaming();
-      orbState.value = "idle";
+      setOrb("idle");
+      void maybeSpeakAssistantReply();
       return;
     }
     case "error": {
@@ -822,7 +825,7 @@ export function handleGaiaEvent(payload: unknown): void {
         blocks: [...m.blocks, { kind: "text", text: `请求失败：${detail}` }],
       }));
       finalizeStreaming();
-      orbState.value = "idle";
+      setOrb("idle");
       return;
     }
     default:
@@ -848,9 +851,9 @@ export function handleRuntimeState(state: RuntimeState, detail: string): void {
     );
     if (!alreadyShown) appendSystem(text, "gaiacpp 内核");
   }
-  if (state === "failed") orbState.value = "idle";
-  else if (state === "busy" || state === "starting") orbState.value = "thinking";
-  else orbState.value = "idle";
+  if (state === "failed") setOrb("idle");
+  else if (state === "busy" || state === "starting") setOrb("thinking");
+  else setOrb("idle");
 }
 
 async function refreshTrayStatus(): Promise<void> {
@@ -899,6 +902,7 @@ export async function initAgent(): Promise<void> {
 
   try {
     const boot = asRecord(await call<unknown>("get_bootstrap_state"));
+    applyVoiceConfig(asRecord(asRecord(boot?.config)?.voice));
     const core = coreFrom(boot?.core);
     stopHistoryPersistence();
     activeCore.value = core;
@@ -965,6 +969,7 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
     return;
   }
   appendUser(text);
+  stopSpeaking();
   try {
     await call("agent_submit", { text, mode });
   } catch (e) {
@@ -1033,6 +1038,7 @@ export async function runPiCommand(command: string): Promise<unknown> {
 
 export function disposeAgent(): void {
   stopHistoryPersistence();
+  void disposeVoice();
   for (const un of unlisteners) un();
   unlisteners = [];
 }

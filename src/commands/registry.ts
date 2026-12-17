@@ -55,10 +55,10 @@ const appCommands: CommandSpec[] = [
   },
   {
     name: "voice",
-    summary: "语音开关与设置（Phase 2）",
-    args: "[on|off|test|voice stella|tide]",
+    summary: "语音开关、音色与 DeepSeek 在线探针（Phase 2）",
+    args: "[on|off|auto on|off|voice stella|tide|test|say <text>]",
     source: "app",
-    run: (ctx) => ctx.appendCard("语音", "语音将在 Phase 2 接入 DeepSeek 在线 ASR/TTS。"),
+    run: (ctx) => ctx.appendCard("语音", "在对话中输入 /voice 查看状态与用法。"),
   },
   {
     name: "browser",
@@ -123,6 +123,7 @@ export const GAIACPP_COMMANDS: readonly string[] = [
   "quit",
   "doctor",
   "provider",
+  "voice",
 ];
 
 export function commandSupportedByCore(name: string, core: CoreName): boolean {

@@ -2,7 +2,7 @@
 
 **项目目标：轻量化的个人电脑助手。**
 
-基于 Pi / gaiacpp 双可选内核 + Tauri 2 + Preact 构建，当前完成 **Phase 0 / Phase 1** 与 **Phase 1.5** 的 gaiacpp 适配；**gaiacpp 是默认内核**（内置 v0.28.0 二进制），Pi 仍保留为可选内核。
+基于 Pi / gaiacpp 双可选内核 + Tauri 2 + Preact 构建，当前完成 **Phase 0 / Phase 1**、**Phase 1.5** 的 gaiacpp 适配与 **Phase 2** 语音；**gaiacpp 是默认内核**（内置 v0.28.0 二进制），Pi 仍保留为可选内核。
 
 ![简 Pi 界面一览：Phase 1 单对话框、Release 构建、斜杠命令菜单、API Key 掩码输入、托盘不可用提示](docs/screenshots/overview.png)
 
@@ -14,15 +14,15 @@
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
 - gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、中止、模型切换、`/new`、前端历史显示恢复
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
-- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
+- Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
+- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：25 个前端单元测试、19 个 Rust 单元 / 假子进程集成测试通过；`cargo check` 通过；NSIS 安装包构建通过（发布构建产物见下方）
+- 测试：35 个前端单元测试通过；24 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 
 Phase 1.5 后续：gaiacpp daemon sidecar / 真实多轮长程验收（当前只支持 `--stdio`，gaiacpp 已内置并设为默认内核）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
-Phase 2：DeepSeek 在线 ASR/TTS、圆球四态语音联动
 Phase 3：独立自动化 Edge（CDP、专用 profile、`/browser`）；对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 Phase 4：自我改进（guardian/memory/self、干跑、回滚）
 Phase 5：多 Agent Hub、`/agent`、MCP
@@ -58,6 +58,13 @@ npm run tauri dev
 - `/new` 会清空当前显示并新建会话，同时沿用已保存的模型与思考等级
 - `/doctor`：查看数据目录、Pi / gaiacpp 路径、当前内核运行状态与配置
 - `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭
+- `/voice`：查看语音状态与用法
+  - `/voice on` / `/voice off`：语音总开关（麦克风按钮 + 助手回复自动朗读），默认关闭
+  - `/voice auto on|off`：只切换自动朗读
+  - `/voice voice stella|tide`：TTS 音色（stella 女声默认，tide 男声）
+  - `/voice test`：DeepSeek 在线 TTS → ASR 往返探针（会产生极少量费用）
+  - `/voice say <文本>`：用 DeepSeek TTS 朗读一段文字
+  - 语音 Key 复用 `/key deepseek`（`provider/deepseek`）；录音在麦克风按钮点击开始/结束，识别结果填入输入框，不自动发送
 
 ## 内核 gaiacpp（默认）
 
@@ -76,6 +83,12 @@ npm run tauri dev
     "ctxSize": 131072,
     "maxTokens": 8192,
     "effort": "high"
+  },
+  "voice": {
+    "enabled": false,
+    "autoSpeak": true,
+    "voice": "stella",
+    "baseUrl": "https://api.deepseek.com"
   }
 }
 ```
@@ -145,7 +158,8 @@ npm run release
 - Pi 未配置模型 Key 时，对话会返回 “No API key found”；先 `/key deepseek`。
 - gaiacpp 已随主程序内置，无需另装；Pi 内核仍使用已安装的 Pi（`pi.cmd` / `pi.exe`），Pi 的自动下载运行时尚未实现。
 - gaiacpp `--stdio` 没有 steer/follow-up、持久 `get_messages` 和运行中思考切换，daemon HTTP+SSE sidecar 尚未启用；恢复显示历史不等于恢复模型上下文。
-- `/voice`、`/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。
+- 语音只走 DeepSeek 在线接口（`POST /v1/tools/asr`、`POST /v1/tools/tts`），不会回退到本地/系统 TTS；单次录音上限 120 秒、8 MiB，TTS 单次上限 10000 字符；`/voice` 在 Pi 与 gaiacpp 两种内核下都可用（宿主侧能力）。
+- `/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。
 - 在 DSH 的受控子进程中启动时，应用进程会被限制写入 `%LOCALAPPDATA%` 和 HKCU Run，此时会自动
   回退到 exe 同目录的 `JianPiData`；从桌面/开始菜单正常启动不需要。数据目录和 WebView 数据目录
   都会先实测写入，避免把 WebView2 指到写不了的位置（那会白屏后闪退）。

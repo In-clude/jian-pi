@@ -224,6 +224,7 @@ describe("gaiacpp command gating", () => {
       "quit",
       "doctor",
       "provider",
+      "voice",
     ]) {
       expect(GAIACPP_COMMANDS).toContain(name);
       expect(commandSupportedByCore(name, "gaiacpp")).toBe(true);
@@ -244,7 +245,6 @@ describe("gaiacpp command gating", () => {
       "autostart",
       "config",
       "set",
-      "voice",
       "browser",
       "self",
       "agent",

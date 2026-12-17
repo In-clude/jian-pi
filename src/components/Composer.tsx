@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { allCommands, filterCommands, findCommand, type CommandSpec } from "../commands/registry";
 import { parseSlashCommand } from "../commands/parse";
+import { dictation, voiceEnabled, voiceListening } from "../store";
 import { SlashMenu } from "./SlashMenu";
 
 export function Composer({
   onSubmit,
   onMic,
-  micOn,
 }: {
   onSubmit: (text: string) => void;
   onMic: () => void;
-  micOn: boolean;
 }) {
   const [text, setText] = useState("");
   const [active, setActive] = useState(0);
@@ -29,6 +28,17 @@ export function Composer({
   useEffect(() => {
     setActive(0);
   }, [query]);
+
+  useEffect(() => {
+    const d = dictation.value;
+    if (!d) return;
+    dictation.value = null;
+    setText((prev) => {
+      if (!prev.trim()) return d.text;
+      return prev.endsWith(" ") || prev.endsWith("\n") ? `${prev}${d.text}` : `${prev} ${d.text}`;
+    });
+    requestAnimationFrame(() => areaRef.current?.focus());
+  }, [dictation.value]);
 
   useEffect(() => {
     const el = areaRef.current;
@@ -115,11 +125,17 @@ export function Composer({
         />
         <div class="composer-actions">
           <button
-            class={`icon-btn mic ${micOn ? "on" : ""}`}
-            title={micOn ? "停止语音输入" : "开始语音输入"}
+            class={`icon-btn mic ${voiceListening.value ? "on" : ""}`}
+            title={
+              voiceListening.value
+                ? "停止录音并识别"
+                : voiceEnabled.value
+                  ? "开始语音输入"
+                  : "语音已关闭（/voice on 开启）"
+            }
             onClick={onMic}
           >
-            {micOn ? "■" : "◉"}
+            {voiceListening.value ? "■" : "◉"}
           </button>
           <button
             class="icon-btn send"

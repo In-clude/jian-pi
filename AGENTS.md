@@ -15,8 +15,8 @@
 - **Tauri 2 + Preact** 提供单窗口界面
 - 体积尽量小、可后台运行、可维护其他 Agent
 - 前端只有对话窗口，所有功能通过斜杠命令进入
-- 当前完成 Phase 0 / Phase 1，以及 Phase 1.5 的 gaiacpp 适配（gaiacpp 是默认内核，Pi 保留为可选）；
-  `/voice`、`/browser`、`/self`、`/agent` 仍是占位
+- 当前完成 Phase 0 / Phase 1、Phase 1.5 的 gaiacpp 适配与 Phase 2 语音（DeepSeek 在线 ASR/TTS、圆球四态）；
+  gaiacpp 是默认内核，Pi 保留为可选；`/browser`、`/self`、`/agent` 仍是占位
 
 不要把“未来阶段”的功能提前硬编码成已实现状态。
 
@@ -47,11 +47,13 @@
 | --- | --- |
 | `src/App.tsx` | 单窗口、斜杠命令分发 |
 | `src/agent.ts` | Pi / gaiacpp 事件 → UI、启动/会话/命令、gaiacpp 前端历史 |
-| `src/store.ts` | signals 状态 |
+| `src/voice.ts` | 语音录音（16 kHz WAV）、DeepSeek ASR/TTS 调用、自动朗读文本提取 |
+| `src/store.ts` | signals 状态（含语音开关与圆球四态优先级） |
 | `src/commands/` | 命令解析、注册表、测试 |
 | `src/components/` | Header、Transcript、Composer、Orb、KeyPrompt |
 | `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
 | `src-tauri/src/gaiacpp.rs` | gaiacpp `--stdio` 子进程、JSONL、审批/超时、取消、进程监督 |
+| `src-tauri/src/voice.rs` | DeepSeek 在线 ASR/TTS 客户端、探针、语音配置状态 |
 | `src-tauri/resources/gaiacpp.exe` | 内置 gaiacpp v0.28.0 Windows x64 二进制（`include_bytes!` 嵌入主程序，MIT） |
 | `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
 | `src-tauri/src/tray.rs` | 原生 Win32 托盘 |
@@ -149,8 +151,18 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
 - 审批：宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批
 - 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
-- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
 - 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
+
+### 语音（Phase 2，宿主侧能力，两种内核通用）
+
+- 只走 DeepSeek 在线接口：`POST https://api.deepseek.com/v1/tools/asr`（multipart `file`，16-bit PCM WAV 或 Ogg Opus，≤8 MiB / 120 秒，返回 `{text,durationMs}`）与 `POST /v1/tools/tts`（JSON `{text,voice_id:"stella"|"tide",format:"wav",filter_markdown:true}`，≤10000 字符，返回 WAV）；不得回退本地/系统 TTS
+- Key 复用 `provider/deepseek`（或环境变量 `DEEPSEEK_API_KEY`），不写入配置/日志；`reqwest` 未启用 `json`/`multipart` feature，JSON 手写序列化、multipart 手拼 boundary
+- 配置 `voice: {enabled:false, autoSpeak:true, voice:"stella", baseUrl:"https://api.deepseek.com"}`；命令 `/voice [on|off|auto on|off|voice stella|tide|test|say <text>]`，`/voice test` 做在线 TTS → ASR 往返探针
+- 前端录音：Web Audio `getUserMedia` + `ScriptProcessorNode`，线性重采样到 16 kHz 单声道并编码 16-bit PCM WAV；识别结果只填入输入框，不自动发送
+- TTS 播放：`voice_tts` 返回 `tauri::ipc::Response` 原始字节（JS 收到 `ArrayBuffer`），用 `HTMLAudioElement` + blob URL 播放；停止/结束时清理 URL 与回调
+- 自动朗读：gaiacpp `final` 与 Pi `agent_settled`（`aborted` 跳过）后触发；只读助手 `text` 块，独立 `---` 行截断，跳过思考、斜杠命令输出、空 final 和 `请求失败` 文本；用户提交新消息时先停止朗读
+- 圆球四态优先级：`listening > speaking > thinking > idle`；所有 orb 写入走 `store.ts` 的 `setOrb` / `refreshOrb`，内核事件不得覆盖录音/朗读状态
 
 ## 7. 前端约定
 
@@ -199,13 +211,13 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 - **Phase 0/1（当前基础）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
 - **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（`--stdio` JSONL）为默认内核，已完成协议、审批、宿主、前端适配并内置 v0.28.0 二进制；Pi RPC 路径保留为可选内核，不删除；不启用 daemon sidecar、不自动迁移旧会话。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
-- **Phase 2**：DeepSeek 在线 ASR/TTS、圆球四态、语音开关/探针
+- **Phase 2（已完成）**：DeepSeek 在线 ASR/TTS（`/v1/tools/asr`、`/v1/tools/tts`）、圆球四态（idle/listening/thinking/speaking）、`/voice` 语音开关/音色/自动朗读/探针；不做本地/系统 TTS 回退
 - **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）
 - **Phase 5**：多 Agent Hub、外部 CLI 适配、MCP 管理
 - **Phase 6**：加固、文档、安装包优化
 
-不要在执行 Phase 2 时顺手重写 Phase 3 的浏览器与电脑操作层；按阶段提交。
+不要在执行 Phase 3 时顺手重写 Phase 4 的自我改进层；按阶段提交。
 
 ## 12. Git 规则
 

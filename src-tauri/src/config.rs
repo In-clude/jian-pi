@@ -54,6 +54,7 @@ impl Default for GaiaCppConfig {
 }
 
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
+pub const DEEPSEEK_API_BASE_URL: &str = "https://api.deepseek.com";
 pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
 pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
 pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
@@ -130,6 +131,51 @@ impl GaiaCppConfig {
     }
 }
 
+/// Phase 2 语音：只走 DeepSeek 在线 ASR/TTS（`/v1/tools/asr`、`/v1/tools/tts`），
+/// 不回退到本地或系统 TTS。Key 复用 `provider/deepseek`，不写入配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VoiceConfig {
+    /// 语音总开关：开启后麦克风按钮可用，助手回复自动朗读。
+    pub enabled: bool,
+    /// 开启语音时是否自动朗读助手回复。
+    pub auto_speak: bool,
+    /// TTS 音色：stella（女声，默认）或 tide（男声）。
+    pub voice: String,
+    /// 语音接口基地址；ASR/TTS 路径固定为 /v1/tools/asr、/v1/tools/tts。
+    pub base_url: String,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_speak: true,
+            voice: "stella".into(),
+            base_url: DEEPSEEK_API_BASE_URL.into(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn effective_voice(&self) -> &'static str {
+        if self.voice.trim().eq_ignore_ascii_case("tide") {
+            "tide"
+        } else {
+            "stella"
+        }
+    }
+
+    pub fn effective_base_url(&self) -> String {
+        let raw = self.base_url.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            DEEPSEEK_API_BASE_URL.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -197,6 +243,7 @@ pub struct AppConfig {
     pub pi: PiConfig,
     pub gaiacpp: GaiaCppConfig,
     pub agent: AgentConfig,
+    pub voice: VoiceConfig,
     pub ui: UiConfig,
     pub system: SystemConfig,
 }
@@ -209,6 +256,7 @@ impl Default for AppConfig {
             pi: PiConfig::default(),
             gaiacpp: GaiaCppConfig::default(),
             agent: AgentConfig::default(),
+            voice: VoiceConfig::default(),
             ui: UiConfig::default(),
             system: SystemConfig::default(),
         }
@@ -385,6 +433,25 @@ mod tests {
         assert_eq!(cfg.core, "gaiacpp");
         assert_eq!(cfg.version, 3);
         assert_eq!(cfg.gaiacpp.effort, "high");
+    }
+
+    #[test]
+    fn voice_defaults_are_disabled_and_use_deepseek_online_only() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.voice.enabled);
+        assert!(cfg.voice.auto_speak);
+        assert_eq!(cfg.voice.effective_voice(), "stella");
+        assert_eq!(cfg.voice.effective_base_url(), "https://api.deepseek.com");
+        let parsed: AppConfig = serde_json::from_str(
+            r#"{"voice":{"enabled":true,"voice":"tide","baseUrl":"https://example.test/v1/"}}"#,
+        )
+        .expect("voice config should parse");
+        assert!(parsed.voice.enabled);
+        assert_eq!(parsed.voice.effective_voice(), "tide");
+        assert_eq!(parsed.voice.effective_base_url(), "https://example.test/v1");
+        let mut unknown = VoiceConfig::default();
+        unknown.voice = "unknown".into();
+        assert_eq!(unknown.effective_voice(), "stella");
     }
 
     #[test]

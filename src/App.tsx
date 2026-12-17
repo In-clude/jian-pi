@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect } from "preact/hooks";
 import {
   allCommands,
   commandSupportedByCore,
@@ -22,9 +22,19 @@ import {
   dynamicCommands,
   keyPrompt,
   messages,
-  micEnabled,
   orbState,
+  refreshOrb,
+  voiceBusy,
+  voiceEnabled,
+  voiceListening,
 } from "./store";
+import {
+  applyVoiceConfig,
+  finishVoiceInput,
+  speakText,
+  startRecording,
+  stopSpeaking,
+} from "./voice";
 import { call, isTauri } from "./ipc";
 import type { ApprovalDecision } from "./types";
 import { ChatHeader } from "./components/ChatHeader";
@@ -71,8 +81,6 @@ async function persistAgentConfig(patch: {
 }
 
 export function App() {
-  const [micOn, setMicOn] = useState(false);
-
   useEffect(() => {
     void initAgent();
     return () => disposeAgent();
@@ -454,7 +462,104 @@ export function App() {
         }
         return;
       }
-      case "voice":
+      case "voice": {
+        const parts = tokenizeArgs(args);
+        const sub = (parts[0] ?? "").toLowerCase();
+        const cfg = rec(await call<unknown>("config_get"));
+        const voice = rec(cfg?.voice);
+        const usage =
+          "用法：/voice [on|off|auto on|off|voice stella|tide|test|say <text>]\n" +
+          "  /voice on|off — 语音总开关（麦克风输入 + 自动朗读）\n" +
+          "  /voice auto on|off — 只切换自动朗读助手回复\n" +
+          "  /voice voice stella|tide — TTS 音色（女声 / 男声）\n" +
+          "  /voice test — DeepSeek 在线 TTS → ASR 往返探针\n" +
+          "  /voice say <文本> — 用 DeepSeek TTS 朗读一段文字";
+        if (!cfg || !voice) {
+          appendSystem("无法读取语音配置。", "语音");
+          return;
+        }
+        if (!sub || sub === "status") {
+          const status = rec(await call<unknown>("voice_status"));
+          appendSystem(
+            `语音：${voice.enabled === true ? "已开启" : "已关闭"}\n` +
+              `自动朗读：${voice.autoSpeak !== false ? "开" : "关"}\n` +
+              `音色：${text(status?.voice, text(voice.voice, "stella"))}\n` +
+              `DeepSeek Key：${status?.keyPresent === true ? "已配置" : "未配置（先 /key deepseek）"}\n` +
+              `ASR：${text(status?.asrUrl)}\nTTS：${text(status?.ttsUrl)}\n${usage}`,
+            "语音",
+          );
+          return;
+        }
+        if (sub === "on" || sub === "off") {
+          voice.enabled = sub === "on";
+          await call("config_set", { config: cfg });
+          applyVoiceConfig(voice);
+          if (sub === "off") stopSpeaking();
+          const status = rec(await call<unknown>("voice_status"));
+          const keyNote =
+            sub === "on" && status?.keyPresent !== true
+              ? "\n注意：DeepSeek API Key 未配置，先 /key deepseek 才能识别和朗读。"
+              : "";
+          appendSystem(
+            sub === "on"
+              ? `语音已开启：点击麦克风按钮录音输入，助手回复会自动朗读（/voice auto off 可关闭自动朗读）。${keyNote}`
+              : "语音已关闭：麦克风输入与自动朗读已停用。",
+            "语音",
+          );
+          return;
+        }
+        if (sub === "auto") {
+          const value = (parts[1] ?? "").toLowerCase();
+          if (value !== "on" && value !== "off") {
+            appendSystem("用法：/voice auto on|off", "语音");
+            return;
+          }
+          voice.autoSpeak = value === "on";
+          await call("config_set", { config: cfg });
+          applyVoiceConfig(voice);
+          if (value === "off") stopSpeaking();
+          appendSystem(`自动朗读已${value === "on" ? "开启" : "关闭"}。`, "语音");
+          return;
+        }
+        if (sub === "voice") {
+          const name = (parts[1] ?? "").toLowerCase();
+          if (name !== "stella" && name !== "tide") {
+            appendSystem("用法：/voice voice stella|tide（stella 女声，tide 男声）", "语音");
+            return;
+          }
+          voice.voice = name;
+          await call("config_set", { config: cfg });
+          applyVoiceConfig(voice);
+          appendSystem(`TTS 音色已设为 ${name}（${name === "stella" ? "女声" : "男声"}）。`, "语音");
+          return;
+        }
+        if (sub === "test") {
+          appendSystem("正在测试 DeepSeek 语音接口（TTS → ASR 往返，可能产生极少量费用）…", "语音");
+          const result = rec(await call<unknown>("voice_probe", { live: true }));
+          appendSystem(
+            result?.ok === true
+              ? `探针通过：音色 ${text(result.voice)}，TTS 音频 ${text(String(result.ttsBytes ?? "?"))} 字节，ASR 识别为「${text(result.asrText)}」，耗时 ${text(String(result.elapsedMs ?? "?"))} ms。`
+              : `探针返回异常：${pretty(result)}`,
+            "语音",
+          );
+          return;
+        }
+        if (sub === "say") {
+          const speech = args.trim().replace(/^\S+\s*/, "").trim();
+          if (!speech) {
+            appendSystem("用法：/voice say <文本>", "语音");
+            return;
+          }
+          try {
+            await speakText(speech);
+          } catch (e) {
+            appendSystem(`朗读失败：${String(e)}`, "语音");
+          }
+          return;
+        }
+        appendSystem(usage, "语音");
+        return;
+      }
       case "browser":
       case "self":
       case "agent":
@@ -548,6 +653,7 @@ export function App() {
   }
 
   async function submit(raw: string): Promise<void> {
+    stopSpeaking();
     const parsed = parseSlashCommand(raw);
     if (!parsed) {
       if (raw.trim().startsWith("/")) {
@@ -585,13 +691,28 @@ export function App() {
     }
   }
 
-  function toggleMic() {
-    const next = !micOn;
-    setMicOn(next);
-    micEnabled.value = next;
-    orbState.value = next ? "listening" : "idle";
-    if (next) {
-      appendSystem("语音输入将在 Phase 2 接入 DeepSeek 在线 ASR。当前仅切换状态。", "语音");
+  async function toggleMic() {
+    if (voiceListening.value) {
+      await finishVoiceInput();
+      return;
+    }
+    if (voiceBusy.value) {
+      appendSystem("正在识别上一段语音，请稍候…", "语音");
+      return;
+    }
+    if (!voiceEnabled.value) {
+      appendSystem("语音已关闭。输入 /voice on 开启语音功能。", "语音");
+      return;
+    }
+    stopSpeaking();
+    try {
+      await startRecording(() => {
+        void finishVoiceInput();
+      });
+      voiceListening.value = true;
+      refreshOrb();
+    } catch (e) {
+      appendSystem(`无法开始录音：${String(e)}`, "语音");
     }
   }
 
@@ -603,7 +724,7 @@ export function App() {
         onToggleThinking={toggleThinking}
         onApprovalDecision={decideApproval}
       />
-      <Composer onSubmit={(v) => void submit(v)} onMic={toggleMic} micOn={micOn} />
+      <Composer onSubmit={(v) => void submit(v)} onMic={() => void toggleMic()} />
       <KeyPrompt />
     </div>
   );

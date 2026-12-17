@@ -16,6 +16,17 @@ export const activeCore = signal<CoreName>("pi");
 export const slashOpen = signal(false);
 export const slashQuery = signal("");
 export const micEnabled = signal(false);
+export const voiceEnabled = signal(false);
+export const voiceAutoSpeak = signal(true);
+export const voiceName = signal<"stella" | "tide">("stella");
+export const voiceListening = signal(false);
+export const voiceSpeaking = signal(false);
+export const voiceBusy = signal(false);
+export interface Dictation {
+  text: string;
+  seq: number;
+}
+export const dictation = signal<Dictation | null>(null);
 export const keyPrompt = signal<string | null>(null);
 export const trayAvailable = signal(true);
 export const trayDetail = signal("");
@@ -53,4 +64,36 @@ export function appendUser(text: string): void {
 
 export function clearMessages(): void {
   messages.value = [];
+}
+
+/**
+ * 圆球四态：录音（listening）与朗读（speaking）是宿主侧语音状态，
+ * 优先级高于内核的 thinking；内核事件不能把正在录音/朗读的圆球改回 idle。
+ */
+export function setOrb(next: OrbState): void {
+  if (voiceListening.value) {
+    orbState.value = "listening";
+    return;
+  }
+  if (voiceSpeaking.value) {
+    orbState.value = "speaking";
+    return;
+  }
+  orbState.value = next;
+}
+
+export function refreshOrb(): void {
+  if (voiceListening.value) {
+    orbState.value = "listening";
+    return;
+  }
+  if (voiceSpeaking.value) {
+    orbState.value = "speaking";
+    return;
+  }
+  if (runtimeState.value === "busy" || runtimeState.value === "starting") {
+    orbState.value = "thinking";
+    return;
+  }
+  orbState.value = "idle";
 }
