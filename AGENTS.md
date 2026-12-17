@@ -69,6 +69,9 @@ npm run tauri dev
 cargo check --manifest-path src-tauri/Cargo.toml
 
 # 发布（含 NSIS、代码签名，并同步 release/）
+# 必须先映射 Cargo 依赖源码路径，否则构建账户用户名会被嵌进 exe
+$env:RUSTFLAGS = "--remap-path-prefix=${env:USERPROFILE}\.cargo=C:\cargo"
+cargo clean --manifest-path src-tauri/Cargo.toml --release
 npm run release
 ```
 
@@ -77,6 +80,10 @@ npm run release
 - `src-tauri/target/release/jian-pi.exe`（签名后同步到 `release/jian-pi.exe`）
 - `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（签名后同步到 `release/`）
 - 单独执行 `npm run tauri build` 时，Tauri 打包后会还原未签名的独立主程序；需要已签名主程序时必须用 `npm run release`
+
+**发布构建必须做路径重映射**：Rust 依赖会把编译时的源码绝对路径写进 exe（如 panic 位置），直接发布会泄露构建账户的 Windows 用户名。`RUSTFLAGS` 仅对当前 PowerShell 会话有效，若已有其他 flags 用空格追加，不要覆盖；`C:\cargo` 只是写入二进制的通用前缀，不需要真实存在。改完 `RUSTFLAGS` 后用 `cargo clean --release` 确保依赖重新编译；`npm run release` 及其打包、签名步骤会继承该环境变量。仅 `strip` 不能去掉这些字符串，发布时也不要用 `npm run tauri build` 替代 `npm run release`。
+
+发布后确认 `release/jian-pi.exe` 不再包含 `${env:USERPROFILE}\.cargo`，且包含替换后的 `C:\cargo\registry\src`；安装包必须由重新构建后的主程序生成。
 
 在 DSH 受控子进程中开发时，应用可能无法写 `%LOCALAPPDATA%`，需要：
 
