@@ -5,6 +5,8 @@
 
 ## 1. 项目定位
 
+**项目目标：轻量化的个人电脑助手。**
+
 简 Pi（JianPi）是一个 Windows 桌面 AI Agent：
 
 - **Pi（`@earendil-works/pi-coding-agent`）是不可修改的 Agent 内核**，只通过 RPC 子进程接入
@@ -167,12 +169,12 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 - **Phase 0/1（当前）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
 - **Phase 2**：DeepSeek 在线 ASR/TTS、圆球四态、语音开关/探针
-- **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）
+- **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）
 - **Phase 5**：多 Agent Hub、外部 CLI 适配、MCP 管理
 - **Phase 6**：加固、文档、安装包优化
 
-不要在执行 Phase 2 时顺手重写 Phase 3 的浏览器层；按阶段提交。
+不要在执行 Phase 2 时顺手重写 Phase 3 的浏览器与电脑操作层；按阶段提交。
 
 ## 12. Git 规则
 

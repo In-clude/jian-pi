@@ -1,16 +1,10 @@
 # 简 Pi（JianPi）
 
-Pi 核心 + Tauri 2 + Preact 的轻量桌面 Agent。当前处于 **Phase 0 / Phase 1** 实现中。
+**项目目标：轻量化的个人电脑助手。**
 
-![Phase 1 单对话框](docs/screenshots/phase1.png)
+基于 Pi 核心 + Tauri 2 + Preact 构建，当前处于 **Phase 0 / Phase 1** 实现中。
 
-![Release 构建](docs/screenshots/release.png)
-
-![斜杠命令菜单](docs/screenshots/slash-commands.png)
-
-![API Key 掩码输入](docs/screenshots/key-prompt.png)
-
-![托盘不可用提示](docs/screenshots/tray-warning.png)
+![简 Pi 界面一览：Phase 1 单对话框、Release 构建、斜杠命令菜单、API Key 掩码输入、托盘不可用提示](docs/screenshots/overview.png)
 
 ## 已完成
 
@@ -22,12 +16,12 @@ Pi 核心 + Tauri 2 + Preact 的轻量桌面 Agent。当前处于 **Phase 0 / Ph
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：8 个前端单元测试通过；`cargo check` 通过；NSIS 安装包构建通过
+- 测试：16 个前端单元测试、4 个 Rust 单元测试通过；`cargo check` 通过；NSIS 安装包构建通过
 
 ## 未完成（按计划）
 
 Phase 2：DeepSeek 在线 ASR/TTS、圆球四态语音联动
-Phase 3：独立自动化 Edge（CDP、专用 profile、`/browser`）
+Phase 3：独立自动化 Edge（CDP、专用 profile、`/browser`）；对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 Phase 4：自我改进（guardian/memory/self、干跑、回滚）
 Phase 5：多 Agent Hub、`/agent`、MCP
 Phase 6：加固、NSIS 打包、文档
@@ -57,6 +51,8 @@ npm run tauri dev
   - OpenCode Zen（`opencode`）与 OpenCode Go（`opencode-go`）在 Pi 中共用 `OPENCODE_API_KEY`，两个入口保存的是同一份凭据 `provider/opencode`，后设置的会覆盖先设置的
   - OpenCode Go 订阅 Key 要选 `opencode-go/...` 下的模型（如 `/model opencode-go/deepseek-v4.1-flash`）；`opencode/...` 是 Zen 按余额计费，余额为空时会报 402
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
+- `/model`、`/thinking` 成功后会写回配置（`agent.defaultProvider` / `agent.defaultModel` / `agent.thinking`），重启应用或 `/new` 时自动重新应用
+- `/new` 会清空当前显示并新建会话，同时沿用已保存的模型与思考等级
 - `/doctor`：查看数据目录、Pi 路径、运行状态与配置
 - `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭
 
