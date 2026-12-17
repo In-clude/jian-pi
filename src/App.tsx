@@ -253,6 +253,27 @@ export function App() {
             appendSystem("gaiacpp 内核不支持 /model next；请用 /model <id> 指定。", "模型");
             return;
           }
+          const slash = args.indexOf("/");
+          if (slash > 0) {
+            const provider = args.slice(0, slash).trim().toLowerCase();
+            const modelId = args.slice(slash + 1).trim();
+            if (
+              modelId &&
+              ["deepseek", "opencode-go", "opencode"].includes(provider)
+            ) {
+              const result = rec(
+                await call<unknown>("agent_gaiacpp_set_provider", { provider, model: modelId }),
+              );
+              appendSystem(
+                `已切换 provider：${text(result?.provider, provider)}，模型：${text(
+                  result?.model,
+                  modelId,
+                )}（gaiacpp 已重启，上下文已重置）`,
+                "模型",
+              );
+              return;
+            }
+          }
           await call("agent_set_model", { provider: "gaiacpp", modelId: args.trim() });
           appendSystem(`已请求切换模型：${args.trim()}（等待 gaiacpp 确认）`, "模型");
           return;
@@ -343,6 +364,42 @@ export function App() {
             config: boot?.config,
           }),
           "诊断",
+        );
+        return;
+      }
+      case "provider": {
+        if (activeCore.value !== "gaiacpp") {
+          appendSystem(
+            "当前是 Pi 内核；/provider 仅用于 gaiacpp。Pi 请使用 /model 供应商/模型。",
+            "内核",
+          );
+          return;
+        }
+        const parts = tokenizeArgs(args);
+        if (parts.length === 0) {
+          const cfg = rec(await call<unknown>("config_get"));
+          const gaia = rec(cfg?.gaiacpp);
+          appendSystem(
+            `当前 provider：${text(gaia?.provider, "deepseek")}\n当前模型：${text(
+              gaia?.model,
+            )}\n端点配置：${text(gaia?.baseUrl)}\n可用：deepseek、opencode-go、opencode\n用法：/provider <name> [model]（OpenCode 凭据用 /key opencode-go 或 /key opencode 保存到同一份 provider/opencode）`,
+            "内核",
+          );
+          return;
+        }
+        const provider = parts[0] ?? "";
+        const model = parts.slice(1).join(" ").trim();
+        const result = rec(
+          await call<unknown>("agent_gaiacpp_set_provider", {
+            provider,
+            model: model || undefined,
+          }),
+        );
+        appendSystem(
+          `已切换 provider：${text(result?.provider, provider)}，模型：${text(
+            result?.model,
+          )}（gaiacpp 已重启，上下文已重置）`,
+          "内核",
         );
         return;
       }

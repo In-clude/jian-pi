@@ -12,12 +12,12 @@
 - 圆球状态组件、思考折叠组件、工具卡片
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
-- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、中止、模型切换、`/new`、前端历史显示恢复
+- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、中止、模型切换、`/new`、前端历史显示恢复
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
-- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
+- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：25 个前端单元测试、16 个 Rust 单元 / 假子进程集成测试通过；`cargo check` 通过；NSIS 安装包构建通过（发布构建产物见下方）
+- 测试：25 个前端单元测试、19 个 Rust 单元 / 假子进程集成测试通过；`cargo check` 通过；NSIS 安装包构建通过（发布构建产物见下方）
 
 ## 未完成（按计划）
 
@@ -51,6 +51,7 @@ npm run tauri dev
 - `/`：命令菜单；`↑/↓` 选择，`Enter` 执行/补全，`Esc` 关闭
 - `/key <provider>`：设置 API Key（掩码输入，保存到凭据管理器并重启当前内核）。可用 `deepseek`、`openai`、`anthropic`、`openrouter`、`gemini`、`opencode`、`opencode-go`
   - OpenCode Zen（`opencode`）与 OpenCode Go（`opencode-go`）在 Pi 中共用 `OPENCODE_API_KEY`，两个入口保存的是同一份凭据 `provider/opencode`，后设置的会覆盖先设置的
+  - gaiacpp 同样复用这份凭据：`/key opencode-go` 后执行 `/provider opencode-go`（或 `/model opencode-go/deepseek-v4.1-flash`）即可使用 OpenCode Go 订阅
   - OpenCode Go 订阅 Key 要选 `opencode-go/...` 下的模型（如 `/model opencode-go/deepseek-v4.1-flash`）；`opencode/...` 是 Zen 按余额计费，余额为空时会报 402
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
 - `/model`、`/thinking` 成功后会写回配置（`agent.defaultProvider` / `agent.defaultModel` / `agent.thinking`），重启应用或 `/new` 时自动重新应用
@@ -83,8 +84,9 @@ npm run tauri dev
 - 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`（`effort` 非空时追加 `--effort`）；不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
 - 密钥仍存 Windows 凭据管理器：先用 `/key deepseek` 设置（或设置环境变量 `DEEPSEEK_API_KEY`），只注入子进程环境；`GAIA_HOME` 固定在 `<数据目录>/gaiacpp/home`，不读写 `~/.gaia`
 - `baseUrl` 必须以 `/v1` 结尾；`effort` 通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
-- gaiacpp 模式首版只开放：普通对话、`/new`、`/abort`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
-- `/model <id>` 发送 `"/model <id>"` 并在成功后写回 `gaiacpp.model`；`/model`（或 `/models`）发送 `"/model"` 列举。中断用 `/abort`，不支持 steer / follow-up
+- gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
+- `/provider`：查看/切换 gaiacpp provider；`/provider opencode-go` 使用 `https://opencode.ai/inference/go/openai/v1` 与默认模型 `deepseek-v4.1-flash`，`/provider opencode-go deepseek-v4-pro` 可指定模型；`/model opencode-go/<id>` 等价于切 provider + 模型（会重启 gaiacpp 并重置上下文）。gaiacpp 不原生支持自定义 header，宿主为 OpenCode（Go / Zen）启动 127.0.0.1 临时代理，转发请求并注入 `x-opencode-session`，不记录 Authorization/Key
+- `/model <id>` 在当前 provider 内发送 `"/model <id>"` 并在成功后写回 `gaiacpp.model`；`/model`（或 `/models`）发送 `"/model"` 列举。中断用 `/abort`，不支持 steer / follow-up
 - gaiacpp 进程不跨应用重启保存上下文；首版只恢复前端保存在本地的显示历史
 - 真实 gaiacpp 冒烟需显式开启，不进入默认测试：
 
@@ -111,8 +113,8 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`（25.99 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.03 MiB）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`（27.95 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.53 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
 
 ## 代码签名

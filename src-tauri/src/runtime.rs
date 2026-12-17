@@ -589,6 +589,43 @@ impl Runtime {
         self.gaiacpp.decide(confirm_id, decision).await
     }
 
+    pub async fn gaiacpp_set_provider(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Result<Value, String> {
+        if !self.is_gaiacpp().await {
+            return Err("当前不是 gaiacpp 内核，不能用 /provider 切换 provider".into());
+        }
+        let provider = provider.trim().to_ascii_lowercase();
+        let Some((base_url, default_model)) = config::provider_preset(&provider) else {
+            return Err(format!(
+                "不支持的 gaiacpp provider：{provider}（可用：deepseek、opencode-go、opencode）"
+            ));
+        };
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(default_model);
+        if model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("模型 id 不能包含空白或控制字符".into());
+        }
+        let mut cfg = self.config().await;
+        cfg.gaiacpp.provider = provider.clone();
+        cfg.gaiacpp.base_url = base_url.to_string();
+        cfg.gaiacpp.model = model.to_string();
+        config::save(&self.root, &cfg)?;
+        *self.cfg.write().await = cfg;
+        let gaia = Arc::clone(&self.gaiacpp);
+        let _ = gaia.stop().await;
+        let started = gaia.start().await?;
+        Ok(json!({
+            "provider": provider,
+            "model": model,
+            "started": started,
+        }))
+    }
+
     pub async fn get_state(&self) -> Result<Value, String> {
         if self.is_gaiacpp().await {
             return Ok(self.snapshot().await);

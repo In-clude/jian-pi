@@ -145,10 +145,11 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
 - 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.0 二进制在首次使用时从主程序解压到托管路径，不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
 - stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
+- provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
 - stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
 - 审批：宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批
 - 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
-- 只开放命令：普通对话、`/new`、`/abort`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
 - 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
 
 ## 7. 前端约定

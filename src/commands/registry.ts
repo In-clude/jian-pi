@@ -48,6 +48,12 @@ const appCommands: CommandSpec[] = [
     source: "app",
   },
   {
+    name: "provider",
+    summary: "查看/切换 gaiacpp provider（deepseek / opencode-go / opencode）",
+    args: "[name] [model]",
+    source: "app",
+  },
+  {
     name: "voice",
     summary: "语音开关与设置（Phase 2）",
     args: "[on|off|test|voice stella|tide]",
@@ -116,6 +122,7 @@ export const GAIACPP_COMMANDS: readonly string[] = [
   "clear",
   "quit",
   "doctor",
+  "provider",
 ];
 
 export function commandSupportedByCore(name: string, core: CoreName): boolean {

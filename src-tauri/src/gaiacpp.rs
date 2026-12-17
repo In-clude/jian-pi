@@ -6,9 +6,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::task::JoinHandle;
 
 use crate::config::{self, AppConfig, GaiaCppConfig};
 use crate::runtime::{read_bounded_line, LineOutcome, RuntimeState, CREATE_NO_WINDOW};
@@ -87,6 +89,24 @@ struct ActiveQuery {
     aborted: bool,
 }
 
+struct ActiveProxy {
+    base_url: String,
+    upstream: String,
+    #[allow(dead_code)]
+    session_id: String,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ActiveProxy {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
+}
+
 struct Inner {
     child: Option<Child>,
     stdin_tx: Option<mpsc::Sender<String>>,
@@ -97,6 +117,7 @@ struct Inner {
     active_query: Option<ActiveQuery>,
     pending_approvals: HashMap<String, PendingApproval>,
     stderr_tail: VecDeque<String>,
+    proxy: Option<ActiveProxy>,
 }
 
 pub struct GaiaCppRuntime {
@@ -127,6 +148,7 @@ impl GaiaCppRuntime {
                 active_query: None,
                 pending_approvals: HashMap::new(),
                 stderr_tail: VecDeque::new(),
+                proxy: None,
             }),
             limits: Limits::default(),
             #[cfg(test)]
@@ -159,6 +181,7 @@ impl GaiaCppRuntime {
                     active_query: None,
                     pending_approvals: HashMap::new(),
                     stderr_tail: VecDeque::new(),
+                    proxy: None,
                 }),
                 limits,
                 events: Some(tx),
@@ -225,6 +248,10 @@ impl GaiaCppRuntime {
             "activeQuery": inner.active_query.as_ref().map(|q| q.kind.label()),
             "pendingApprovals": pending,
             "stderrTail": inner.stderr_tail.iter().cloned().collect::<Vec<_>>(),
+            "proxy": inner.proxy.as_ref().map(|p| json!({
+                "baseUrl": p.base_url,
+                "upstream": p.upstream,
+            })),
         })
     }
 
@@ -275,8 +302,25 @@ impl GaiaCppRuntime {
             .map_err(|e| format!("无法创建 GAIA_HOME（{}）：{e}", gaia_home.display()))?;
 
         let (env_name, secret_name) = cfg.gaiacpp.key_env()?;
-        let args = build_args(&cfg.gaiacpp, &workspace, env_name)?;
         let key = self.resolve_api_key(&env_name, &secret_name)?;
+        let upstream_base = normalize_base_url(&cfg.gaiacpp.effective_base_url())?;
+        let proxy = if cfg.gaiacpp.needs_opencode_session_proxy() {
+            Some(start_session_proxy(&upstream_base)?)
+        } else {
+            None
+        };
+        let launch_base_url = proxy
+            .as_ref()
+            .map(|p| p.base_url.clone())
+            .unwrap_or_else(|| upstream_base.clone());
+        let model = cfg.gaiacpp.effective_model();
+        let args = build_args_resolved(
+            &cfg.gaiacpp,
+            &workspace,
+            env_name,
+            &launch_base_url,
+            &model,
+        )?;
 
         let mut cmd = Command::new(&location.program);
         cmd.args(&location.prefix_args)
@@ -326,6 +370,7 @@ impl GaiaCppRuntime {
             inner.active_query = None;
             inner.pending_approvals.clear();
             inner.stderr_tail.clear();
+            inner.proxy = proxy;
             generation
         };
 
@@ -671,7 +716,7 @@ impl GaiaCppRuntime {
             "gaiacpp 输出单行超过 {} 字节上限，已停止",
             self.limits.max_line_bytes
         );
-        let (child, sender, pending, new_generation) = {
+        let (child, sender, pending, proxy, new_generation) = {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
                 return;
@@ -689,6 +734,7 @@ impl GaiaCppRuntime {
                 inner.child.take(),
                 inner.stdin_tx.take(),
                 pending,
+                inner.proxy.take(),
                 inner.generation,
             )
         };
@@ -697,6 +743,7 @@ impl GaiaCppRuntime {
             let _ = tx.send(Err(detail.clone()));
         }
         drop(sender);
+        drop(proxy);
         if let Some(mut child) = child {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -716,7 +763,7 @@ impl GaiaCppRuntime {
         read_error: Option<String>,
         ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
-        let (child, sender, pending, stderr_tail) = {
+        let (child, sender, pending, proxy, stderr_tail) = {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
                 return;
@@ -736,10 +783,12 @@ impl GaiaCppRuntime {
                 inner.child.take(),
                 inner.stdin_tx.take(),
                 pending,
+                inner.proxy.take(),
                 stderr_tail,
             )
         };
         drop(sender);
+        drop(proxy);
 
         let mut exit_code = None;
         if let Some(mut child) = child {
@@ -795,7 +844,7 @@ impl GaiaCppRuntime {
     }
 
     async fn teardown(&self) -> Vec<PendingApproval> {
-        let (child, sender, pending) = {
+        let (child, sender, pending, proxy) = {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1);
             inner.active_query = None;
@@ -805,9 +854,15 @@ impl GaiaCppRuntime {
                 .map(|(_, p)| p)
                 .collect();
             inner.stderr_tail.clear();
-            (inner.child.take(), inner.stdin_tx.take(), pending)
+            (
+                inner.child.take(),
+                inner.stdin_tx.take(),
+                pending,
+                inner.proxy.take(),
+            )
         };
         drop(sender);
+        drop(proxy);
         if let Some(mut child) = child {
             if tokio::time::timeout(self.limits.stop_grace, child.wait())
                 .await
@@ -1036,13 +1091,26 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(test)]
 fn build_args(
     cfg: &GaiaCppConfig,
     workspace: &Path,
     env_name: &str,
 ) -> Result<Vec<String>, String> {
-    let base_url = normalize_base_url(&cfg.base_url)?;
-    let model = cfg.model.trim();
+    let base_url = normalize_base_url(&cfg.effective_base_url())?;
+    let model = cfg.effective_model();
+    build_args_resolved(cfg, workspace, env_name, &base_url, &model)
+}
+
+fn build_args_resolved(
+    cfg: &GaiaCppConfig,
+    workspace: &Path,
+    env_name: &str,
+    base_url: &str,
+    model: &str,
+) -> Result<Vec<String>, String> {
+    let base_url = normalize_base_url(base_url)?;
+    let model = model.trim();
     if model.is_empty() {
         return Err("gaiacpp.model 不能为空".into());
     }
@@ -1078,6 +1146,309 @@ fn build_args(
         args.push(effort.to_string());
     }
     Ok(args)
+}
+
+fn start_session_proxy(upstream_base: &str) -> Result<ActiveProxy, String> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法启动 OpenCode 本地代理：{e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("无法配置 OpenCode 本地代理：{e}"))?;
+    let addr = std_listener
+        .local_addr()
+        .map_err(|e| format!("无法读取 OpenCode 本地代理地址：{e}"))?;
+    let listener = TcpListener::from_std(std_listener)
+        .map_err(|e| format!("无法启动 OpenCode 本地代理：{e}"))?;
+    let upstream = upstream_base.trim_end_matches('/').to_string();
+    let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+    let session_id = format!("jianpi-{}", uuid::Uuid::new_v4());
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("无法创建 OpenCode 代理 HTTP 客户端：{e}"))?;
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let upstream_task = upstream.clone();
+    let session_task = session_id.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let client = client.clone();
+                            let upstream = upstream_task.clone();
+                            let session_id = session_task.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = handle_proxy_connection(stream, client, &upstream, &session_id).await {
+                                    tracing::debug!("opencode session proxy connection ended: {e}");
+                                }
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    Ok(ActiveProxy {
+        base_url,
+        upstream,
+        session_id,
+        shutdown: Some(shutdown_tx),
+        task,
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), String> {
+    let mut buf = Vec::<u8>::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err("请求头过大".into());
+        }
+        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("连接提前关闭".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8(buf[..header_end].to_vec())
+        .map_err(|_| "请求头不是 UTF-8".to_string())?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or("缺少请求行")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("缺少 method")?.to_string();
+    let target = parts.next().ok_or("缺少 path")?.to_string();
+    let mut headers = Vec::<(String, String)>::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or("请求头格式错误")?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value
+                .parse::<usize>()
+                .map_err(|_| "无效的 Content-Length".to_string())?;
+            if content_length > 32 * 1024 * 1024 {
+                return Err("请求体过大".into());
+            }
+        }
+        headers.push((name.to_string(), value.to_string()));
+    }
+    let is_chunked = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+    });
+    let body_start = header_end + 4;
+    if is_chunked {
+        let mut wire = buf[body_start..].to_vec();
+        let mut pos = 0usize;
+        let mut body = Vec::<u8>::new();
+        loop {
+            let line_end = loop {
+                if let Some(rel) = find_bytes(&wire[pos..], b"\r\n") {
+                    break pos + rel;
+                }
+                let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("chunked 请求体不完整".into());
+                }
+                wire.extend_from_slice(&chunk[..n]);
+            };
+            let size_text = String::from_utf8_lossy(&wire[pos..line_end]);
+            let size_text = size_text.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_text, 16)
+                .map_err(|_| "无效的 chunked 长度".to_string())?;
+            pos = line_end + 2;
+            if size == 0 {
+                break;
+            }
+            while wire.len() < pos + size + 2 {
+                let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("chunked 请求体不完整".into());
+                }
+                wire.extend_from_slice(&chunk[..n]);
+            }
+            if body.len() + size > 32 * 1024 * 1024 {
+                return Err("请求体过大".into());
+            }
+            body.extend_from_slice(&wire[pos..pos + size]);
+            pos += size + 2;
+        }
+        return Ok((method, target, headers, body));
+    }
+    let mut body = buf[body_start..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("请求体不完整".into());
+        }
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > 32 * 1024 * 1024 {
+            return Err("请求体过大".into());
+        }
+    }
+    body.truncate(content_length);
+    Ok((method, target, headers, body))
+}
+
+async fn write_proxy_error(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    detail: &str,
+) -> Result<(), String> {
+    let body = json!({
+        "error": {
+            "message": detail,
+            "type": "proxy_error",
+        }
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())
+}
+
+async fn handle_proxy_connection(
+    mut client_stream: TcpStream,
+    client: reqwest::Client,
+    upstream: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let (method, target, headers, body) = match read_http_request(&mut client_stream).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_proxy_error(&mut client_stream, 400, "Bad Request", &e).await;
+            return Err(e);
+        }
+    };
+    let suffix = target.strip_prefix("/v1").unwrap_or(&target);
+    let url = format!("{upstream}{suffix}");
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|e| format!("无效的请求方法：{e}"))?;
+    let mut builder = client.request(method, &url);
+    let mut has_session = false;
+    let mut has_agent = false;
+    for (name, value) in &headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "upgrade"
+                | "accept-encoding"
+                | "expect"
+        ) {
+            continue;
+        }
+        if lower == "x-opencode-session" {
+            has_session = true;
+        }
+        if lower == "user-agent" {
+            has_agent = true;
+        }
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if !has_session {
+        builder = builder.header("x-opencode-session", session_id);
+    }
+    if !has_agent {
+        builder = builder.header("user-agent", "JianPi/0.1");
+    }
+    let mut response = match builder.body(body).send().await {
+        Ok(response) => response,
+        Err(e) => {
+            let detail = format!("OpenCode 上游请求失败：{e}");
+            let _ = write_proxy_error(&mut client_stream, 502, "Bad Gateway", &detail).await;
+            return Err(detail);
+        }
+    };
+    let status = response.status();
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    for (name, value) in response.headers() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    head.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+    client_stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    client_stream.flush().await.map_err(|e| e.to_string())?;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                client_stream
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client_stream
+                    .write_all(&chunk)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client_stream
+                    .write_all(b"\r\n")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client_stream.flush().await.map_err(|e| e.to_string())?;
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("读取上游响应失败：{e}")),
+        }
+    }
+    client_stream
+        .write_all(b"0\r\n\r\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    client_stream.flush().await.map_err(|e| e.to_string())
 }
 
 fn version_matches(output: &str, expected: &str) -> bool {
@@ -1559,6 +1930,107 @@ rl.on("close", () => {
         assert!(BUNDLED_GAIACPP.starts_with(b"MZ"));
     }
 
+    #[test]
+    fn build_args_opencode_go_uses_go_endpoint_and_model_preset() {
+        let mut cfg = GaiaCppConfig::default();
+        cfg.provider = "opencode-go".into();
+        let args = build_args(&cfg, Path::new("C:\\work"), "OPENCODE_API_KEY").unwrap();
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "--base-url",
+                crate::config::OPENCODE_GO_BASE_URL,
+            ]
+        }));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-m", "deepseek-v4.1-flash"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--api-key-env", "OPENCODE_API_KEY"]));
+
+        cfg.model = "deepseek-v4-pro".into();
+        let args = build_args(&cfg, Path::new("C:\\work"), "OPENCODE_API_KEY").unwrap();
+        assert!(args.windows(2).any(|w| w == ["-m", "deepseek-v4-pro"]));
+    }
+
+    #[tokio::test]
+    async fn opencode_session_proxy_injects_header_and_relays_response() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel::<String>();
+        let upstream_task = tokio::spawn(async move {
+            let mut seen_tx = Some(seen_tx);
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = Vec::<u8>::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + content_length {
+                        if let Some(tx) = seen_tx.take() {
+                            let _ = tx.send(head);
+                        }
+                        break;
+                    }
+                }
+            }
+            let response_body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let proxy = start_session_proxy(&format!("http://{upstream_addr}/v1"))
+            .expect("start opencode session proxy");
+        let proxy_host = proxy
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap()
+            .to_string();
+        let mut stream = TcpStream::connect(&proxy_host).await.unwrap();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {proxy_host}\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{{\"x\":1}}"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "response was {text}");
+        assert!(text.contains("\"ok\":true"), "response was {text}");
+
+        let seen_head = seen_rx.await.unwrap();
+        let lower = seen_head.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-opencode-session: jianpi-"),
+            "upstream request head was {seen_head}"
+        );
+        assert!(
+            lower.contains("authorization: bearer test-key"),
+            "upstream request head was {seen_head}"
+        );
+        upstream_task.abort();
+        drop(proxy);
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn bundled_gaiacpp_extracts_to_managed_path_and_probes_version() {
@@ -1964,6 +2436,11 @@ rl.on("close", () => {
         fs::create_dir_all(&root).expect("create smoke root");
         let mut cfg = AppConfig::default();
         cfg.core = "gaiacpp".into();
+        if let Ok(provider) = std::env::var("JIANPI_GAIACPP_SMOKE_PROVIDER") {
+            if !provider.trim().is_empty() {
+                cfg.gaiacpp.provider = provider.trim().to_string();
+            }
+        }
         if let Ok(bin) = std::env::var("JIANPI_GAIACPP_BIN") {
             if !bin.trim().is_empty() {
                 cfg.gaiacpp.binary = bin.trim().to_string();
@@ -1980,7 +2457,12 @@ rl.on("close", () => {
             }
         }
         let cfg = Arc::new(RwLock::new(cfg));
-        let (rt, mut rx) = GaiaCppRuntime::new_for_test(root, cfg, Limits::default(), None);
+        let key_override = std::env::var("JIANPI_GAIACPP_SMOKE_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        let (rt, mut rx) =
+            GaiaCppRuntime::new_for_test(root, cfg, Limits::default(), key_override);
         rt.start().await.expect("real gaiacpp should start with configured key");
         wait_state(&mut rx, Duration::from_secs(5), "ready").await;
         rt.submit("只回复：OK", None).await.expect("submit smoke query");

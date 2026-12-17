@@ -129,6 +129,15 @@ pub async fn agent_tool_decision(
 }
 
 #[tauri::command]
+pub async fn agent_gaiacpp_set_provider(
+    rt: Rt<'_>,
+    provider: String,
+    model: Option<String>,
+) -> Result<Value, String> {
+    rt.gaiacpp_set_provider(&provider, model.as_deref()).await
+}
+
+#[tauri::command]
 pub async fn agent_compact(rt: Rt<'_>) -> Result<Value, String> {
     rt.compact().await
 }

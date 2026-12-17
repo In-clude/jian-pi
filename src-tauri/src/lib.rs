@@ -254,6 +254,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_bash,
             commands::agent_ui_send,
             commands::agent_tool_decision,
+            commands::agent_gaiacpp_set_provider,
             commands::agent_compact,
             commands::config_get,
             commands::config_set,

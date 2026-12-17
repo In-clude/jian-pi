@@ -53,6 +53,22 @@ impl Default for GaiaCppConfig {
     }
 }
 
+pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
+pub const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
+pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-flash";
+pub const OPENCODE_DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
+/// 支持端点/默认模型预设的 provider（其余 provider 仍可手动填写 baseUrl/model）。
+pub fn provider_preset(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "deepseek" => Some((DEEPSEEK_BASE_URL, DEEPSEEK_DEFAULT_MODEL)),
+        "opencode-go" => Some((OPENCODE_GO_BASE_URL, OPENCODE_DEFAULT_MODEL)),
+        "opencode" => Some((OPENCODE_BASE_URL, OPENCODE_DEFAULT_MODEL)),
+        _ => None,
+    }
+}
+
 impl GaiaCppConfig {
     /// 返回 (`--api-key-env` 使用的环境变量名, Windows 凭据管理器里的 secret 名)。
     pub fn key_env(&self) -> Result<(&'static str, &'static str), String> {
@@ -67,6 +83,50 @@ impl GaiaCppConfig {
                 "不支持的 gaiacpp provider：{other}（可用：deepseek、openai、anthropic、openrouter、gemini、opencode、opencode-go）"
             )),
         }
+    }
+
+    /// 兼容旧配置里残留的 DeepSeek 默认 baseUrl：切到 OpenCode provider 时自动使用对应端点，
+    /// 但保留用户显式填写的自定义端点。
+    pub fn effective_base_url(&self) -> String {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        let raw = self.base_url.trim();
+        if let Some((preset, _)) = provider_preset(&provider) {
+            let is_legacy_default = raw.trim_end_matches('/') == DEEPSEEK_BASE_URL;
+            if raw.is_empty() || (provider != "deepseek" && is_legacy_default) {
+                return preset.to_string();
+            }
+        }
+        if raw.is_empty() {
+            DEEPSEEK_BASE_URL.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    pub fn effective_model(&self) -> String {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        let model = self.model.trim();
+        if let Some((_, preset_model)) = provider_preset(&provider) {
+            if model.is_empty()
+                || (provider != "deepseek" && model == DEEPSEEK_DEFAULT_MODEL)
+            {
+                return preset_model.to_string();
+            }
+        }
+        if model.is_empty() {
+            DEEPSEEK_DEFAULT_MODEL.to_string()
+        } else {
+            model.to_string()
+        }
+    }
+
+    /// OpenCode（Go / Zen）的 OpenAI 兼容端点要求带 `x-opencode-session`；gaiacpp 没有自定义
+    /// header 参数，因此由宿主本地代理转发并注入该 header。
+    pub fn needs_opencode_session_proxy(&self) -> bool {
+        matches!(
+            self.provider.trim().to_ascii_lowercase().as_str(),
+            "opencode-go" | "opencode"
+        )
     }
 }
 
@@ -373,6 +433,36 @@ mod tests {
         )
         .expect("write v2 config");
         assert_eq!(load(&dir.0).core, "pi");
+    }
+
+    #[test]
+    fn opencode_go_provider_uses_go_endpoint_session_proxy_and_shared_secret() {
+        let mut cfg = GaiaCppConfig::default();
+        cfg.provider = "opencode-go".into();
+        // 旧配置残留的 DeepSeek 默认端点/模型在切到 OpenCode Go 后自动换成对应预设。
+        assert_eq!(cfg.effective_base_url(), OPENCODE_GO_BASE_URL);
+        assert_eq!(cfg.effective_model(), OPENCODE_DEFAULT_MODEL);
+        assert_eq!(
+            cfg.key_env().unwrap(),
+            ("OPENCODE_API_KEY", "provider/opencode")
+        );
+        assert!(cfg.needs_opencode_session_proxy());
+
+        cfg.model = "deepseek-v4-pro".into();
+        assert_eq!(cfg.effective_model(), "deepseek-v4-pro");
+        cfg.base_url = "https://gateway.example/v1".into();
+        assert_eq!(cfg.effective_base_url(), "https://gateway.example/v1");
+
+        cfg.provider = "opencode".into();
+        cfg.model = "deepseek-flash".into();
+        cfg.base_url = DEEPSEEK_BASE_URL.into();
+        assert_eq!(cfg.effective_base_url(), OPENCODE_BASE_URL);
+        assert_eq!(cfg.effective_model(), OPENCODE_DEFAULT_MODEL);
+        assert!(cfg.needs_opencode_session_proxy());
+
+        cfg.provider = "deepseek".into();
+        assert!(!cfg.needs_opencode_session_proxy());
+        assert_eq!(cfg.effective_base_url(), DEEPSEEK_BASE_URL);
     }
 
     #[test]
