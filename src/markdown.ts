@@ -1,5 +1,6 @@
 import DOMPurify from "dompurify";
 import { Marked } from "marked";
+import { protectWindowsPaths } from "./markdown-paths";
 
 // 聊天回复常靠单个换行分隔；标准 Markdown 会把它折叠成空格，breaks 保留原有换行。
 const parser = new Marked({
@@ -19,7 +20,7 @@ DOMPurify.addHook("afterSanitizeAttributes", (node) => {
 /** 把模型返回的 Markdown 渲染成可安全插入 DOM 的 HTML。 */
 export function renderMarkdown(text: string): string {
   if (!text) return "";
-  const html = parser.parse(text) as string;
+  const html = parser.parse(protectWindowsPaths(text)) as string;
   return DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     ADD_ATTR: ["target", "rel"],

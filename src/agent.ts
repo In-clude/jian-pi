@@ -148,10 +148,46 @@ function upsertTool(
 }
 
 function finalizeStreaming(): void {
-  messages.value = messages.value.map((m) =>
-    m.streaming ? { ...m, streaming: false } : m,
-  );
+  // agent_settled / Pi 退出后不可能再有工具在运行；残留的 running 只能是被打断的调用。
+  messages.value = messages.value.map((m) => ({
+    ...m,
+    streaming: false,
+    blocks: m.blocks.map((b) =>
+      b.kind === "tool" && b.state === "running"
+        ? { ...b, state: "error" as const, endedAt: Date.now() }
+        : b,
+    ),
+  }));
   currentAssistant = null;
+}
+
+/**
+ * message_end 的最终 content 也会带 toolCall，而流式阶段 toolcall_start 已经建过占位卡片。
+ * 以最终 content 的顺序为准，但保留流式阶段拿到的执行状态/结果，并按 id 去重。
+ */
+export function mergeAssistantBlocks(finalBlocks: Block[], liveBlocks: Block[]): Block[] {
+  const liveTools = new Map<string, Block & { kind: "tool" }>();
+  for (const b of liveBlocks) if (b.kind === "tool") liveTools.set(b.id, b);
+  const seen = new Set<string>();
+  const merged: Block[] = finalBlocks.map((b) => {
+    if (b.kind !== "tool") return b;
+    seen.add(b.id);
+    const live = liveTools.get(b.id);
+    if (!live) return b;
+    return {
+      ...b,
+      name: live.name !== "tool" ? live.name : b.name,
+      args: live.args ?? b.args,
+      state: live.state,
+      result: live.result ?? b.result,
+      startedAt: live.startedAt,
+      endedAt: live.endedAt ?? b.endedAt,
+    };
+  });
+  for (const b of liveBlocks) {
+    if (b.kind === "tool" && !seen.has(b.id)) merged.push(b);
+  }
+  return merged;
 }
 
 function contentToBlocks(content: unknown): Block[] {
@@ -220,7 +256,7 @@ function hydrateMessages(data: unknown): void {
   }
 }
 
-function handlePiEvent(payload: unknown): void {
+export function handlePiEvent(payload: unknown): void {
   const event = asRecord(payload);
   if (!event) return;
   const type = str(event.type);
@@ -277,7 +313,7 @@ function handlePiEvent(payload: unknown): void {
       const error = assistantError(msg);
       const hasText = blocks.some((b) => b.kind === "text" && b.text.length > 0);
       patchMessage(id, (m) => {
-        const next = hasText ? blocks.concat(m.blocks.filter((b) => b.kind === "tool")) : [...m.blocks];
+        const next = hasText ? mergeAssistantBlocks(blocks, m.blocks) : [...m.blocks];
         if (error) next.push({ kind: "text", text: `请求失败：${error}` });
         return { ...m, blocks: next, streaming: false };
       });
@@ -345,6 +381,18 @@ function handlePiEvent(payload: unknown): void {
 
 let trayWarningShown = false;
 
+export function handleRuntimeState(state: RuntimeState, detail: string): void {
+  runtimeState.value = state;
+  runtimeDetail.value = detail;
+  if (state === "stopped" || state === "failed") {
+    // Pi 退出时不会发 agent_settled；不收尾的话下一次回复会并进旧气泡。
+    finalizeStreaming();
+  }
+  if (state === "failed") orbState.value = "idle";
+  else if (state === "busy" || state === "starting") orbState.value = "thinking";
+  else orbState.value = "idle";
+}
+
 async function refreshTrayStatus(): Promise<void> {
   try {
     const status = asRecord(await call<unknown>("tray_status"));
@@ -372,12 +420,9 @@ export async function initAgent(): Promise<void> {  if (!isTauri()) {
   }
 
   unlisteners.push(
-    await on<{ state: string; detail: string }>("agent:state", (p) => {      runtimeState.value = p.state as RuntimeState;
-      runtimeDetail.value = p.detail;
-      if (p.state === "failed") orbState.value = "idle";
-      else if (p.state === "busy" || p.state === "starting") orbState.value = "thinking";
-      else orbState.value = "idle";
-    }),
+    await on<{ state: string; detail: string }>("agent:state", (p) =>
+      handleRuntimeState(p.state as RuntimeState, p.detail),
+    ),
   );
   unlisteners.push(await on<unknown>("agent:event", handlePiEvent));
 

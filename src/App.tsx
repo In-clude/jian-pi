@@ -43,6 +43,18 @@ function truncate(value: string, max = 6000): string {
   return value.length > max ? `${value.slice(0, max)}\n…（已截断）` : value;
 }
 
+async function persistAgentConfig(patch: {
+  defaultProvider?: string;
+  defaultModel?: string;
+  thinking?: string;
+}): Promise<void> {
+  const cfg = rec(await call<unknown>("config_get"));
+  const agent = rec(cfg?.agent);
+  if (!cfg || !agent) return;
+  Object.assign(agent, patch);
+  await call("config_set", { config: cfg });
+}
+
 export function App() {
   const [micOn, setMicOn] = useState(false);
 
@@ -125,6 +137,7 @@ export function App() {
     const match = matches[0];
     if (!match) return;
     await call("agent_set_model", { provider: match.provider, modelId: match.id });
+    await persistAgentConfig({ defaultProvider: match.provider, defaultModel: match.id });
     appendSystem(`已切换到 ${match.provider}/${match.id}`, "模型");
   }
 
@@ -205,12 +218,14 @@ export function App() {
           appendSystem(`当前思考等级：${text(state?.thinkingLevel, "unknown")}`, "思考");
         } else {
           await call("agent_set_thinking", { level: args });
+          await persistAgentConfig({ thinking: args });
           appendSystem(`思考等级已设为 ${args}`, "思考");
         }
         return;
       }
       case "new": {
         await call("agent_new_session");
+        clearMessages();
         appendSystem("已开始新会话。", "会话");
         return;
       }
@@ -274,7 +289,8 @@ export function App() {
           appendSystem("用法：/set <key> <value>，例如 /set ui.alwaysOnTop true", "配置");
           return;
         }
-        const raw = args.slice(args.indexOf(path) + path.length).trim();
+        // tokenizeArgs 会去掉引号；直接截原始 args 会把引号留在值里（"true" 变字符串、路径带引号）。
+        const raw = parts.slice(1).join(" ");
         const value: unknown =
           raw === "true"
             ? true
@@ -341,10 +357,21 @@ export function App() {
         return;
       }
       case "key": {
-        const provider = args.trim();
+        const provider = args.trim().toLowerCase();
         if (!provider) {
           appendSystem(
             "用法：/key <provider>\n可用：deepseek、openai、anthropic、openrouter、gemini、opencode、opencode-go",
+            "密钥",
+          );
+          return;
+        }
+        if (
+          !["deepseek", "openai", "anthropic", "openrouter", "gemini", "opencode", "opencode-go"].includes(
+            provider,
+          )
+        ) {
+          appendSystem(
+            `不支持的 provider：${args.trim()}\n可用：deepseek、openai、anthropic、openrouter、gemini、opencode、opencode-go`,
             "密钥",
           );
           return;

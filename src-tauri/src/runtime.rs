@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
@@ -122,7 +122,20 @@ impl Runtime {
         }
 
         self.set_state(RuntimeState::Starting, "正在启动 Pi 核心").await;
-        let location = locate(&cfg, &self.root).await?;
+        match self.start_process(&cfg).await {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                // Starting 不能是终态：停掉可能已拉起的子进程后落到 Failed，允许重试。
+                self.stop_internal().await;
+                self.set_state(RuntimeState::Failed, format!("Pi 启动失败：{e}"))
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_process(self: &Arc<Self>, cfg: &AppConfig) -> Result<Value, String> {
+        let location = locate(cfg, &self.root).await?;
         let workspace = cfg.resolve_workspace(&self.root);
         std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
         let agent_dir = self.root.join("agent");
@@ -221,6 +234,7 @@ impl Runtime {
                         *self.cfg.write().await = cfg;
                     }
                 }
+                self.apply_agent_defaults(cfg).await;
                 self.set_state(RuntimeState::Ready, "Pi 核心已就绪").await;
                 Ok(json!({
                     "state": RuntimeState::Ready,
@@ -228,31 +242,50 @@ impl Runtime {
                     "session": data,
                 }))
             }
-            Err(e) => {
-                self.set_state(RuntimeState::Failed, format!("Pi 启动失败：{e}")).await;
-                Err(e)
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 用配置里的持久化默认值覆盖 Pi 当前的模型/思考档位。`/new` 与重启都会把 Pi
+    /// 的内存状态恢复成全局默认，所以配置才是唯一事实来源。失败只告警：保存的模型
+    /// 可能已不可用，不应因此让启动或新建会话失败。
+    async fn apply_agent_defaults(&self, cfg: &AppConfig) {
+        let thinking = cfg.agent.thinking.trim();
+        if !thinking.is_empty() {
+            if let Err(e) = self
+                .command(
+                    json!({"type":"set_thinking_level","level": thinking}),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                tracing::warn!("failed to apply default thinking level {thinking:?}: {e}");
+            }
+        }
+
+        let provider = cfg.agent.default_provider.trim();
+        let model = cfg.agent.default_model.trim();
+        if !provider.is_empty() && !model.is_empty() {
+            if let Err(e) = self
+                .command(
+                    json!({"type":"set_model","provider": provider,"modelId": model}),
+                    Duration::from_secs(30),
+                )
+                .await
+            {
+                tracing::warn!("failed to apply default model {provider}/{model}: {e}");
             }
         }
     }
 
     async fn read_stdout(self: Arc<Self>, stdout: tokio::process::ChildStdout) {
+        const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::<u8>::new();
+        let mut overflow = false;
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if n > 8 * 1024 * 1024 {
-                        tracing::error!("pi stdout line too long");
-                        break;
-                    }
-                    if buf.last() == Some(&b'\n') {
-                        buf.pop();
-                    }
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
+            match read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES).await {
+                Ok(LineOutcome::Line) => {
                     if buf.is_empty() {
                         continue;
                     }
@@ -265,12 +298,39 @@ impl Runtime {
                     };
                     self.handle_record(value).await;
                 }
+                Ok(LineOutcome::Eof) => break,
+                Ok(LineOutcome::Overflow) => {
+                    overflow = true;
+                    break;
+                }
                 Err(e) => {
                     tracing::warn!("pi stdout error: {e}");
                     break;
                 }
             }
         }
+
+        if overflow {
+            tracing::error!("pi stdout line exceeds {MAX_LINE_BYTES} bytes; stopping pi");
+            const DETAIL: &str = "Pi 输出单行超过 8 MB，已停止";
+            let child = {
+                let mut inner = self.inner.lock().await;
+                inner.stdin_tx = None;
+                inner.child.take()
+            };
+            if let Some(mut child) = child {
+                let _ = child.kill().await;
+            }
+            // 超限时正在等待的 RPC 不会再有响应，立即失败而不是让调用方等到超时。
+            if let Ok(mut map) = self.pending.lock() {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(DETAIL.to_string()));
+                }
+            }
+            self.set_state(RuntimeState::Failed, DETAIL).await;
+            return;
+        }
+
         let mut inner = self.inner.lock().await;
         inner.child = None;
         inner.stdin_tx = None;
@@ -334,7 +394,7 @@ impl Runtime {
                 let aborted = value.get("aborted").and_then(Value::as_bool).unwrap_or(false);
                 self.set_state(
                     RuntimeState::Ready,
-                    if aborted { "已中止" } else { "就绪" },
+                    if aborted { "已中止" } else { "Pi 核心已就绪" },
                 )
                 .await;
             }
@@ -425,6 +485,9 @@ impl Runtime {
         let data = self
             .command(json!({"type":"new_session"}), Duration::from_secs(30))
             .await?;
+        // `/new` 会把 Pi 的模型/思考档位重置成全局默认，立即用配置里的默认值覆盖回来。
+        let cfg = self.config().await;
+        self.apply_agent_defaults(&cfg).await;
         if let Ok(state) = self
             .command(json!({"type":"get_state"}), Duration::from_secs(15))
             .await
@@ -455,6 +518,58 @@ impl Runtime {
     pub async fn stop(&self) -> Result<Value, String> {
         self.stop_internal().await;
         Ok(self.snapshot().await)
+    }
+}
+
+enum LineOutcome {
+    /// 取到一行；换行符与可选 `\r` 已去掉，内容可能为空。
+    Line,
+    /// 单行内容超过上限；`buf` 中没有追加超限的字节。
+    Overflow,
+    /// 正常 EOF，且没有待处理的残留内容。
+    Eof,
+}
+
+/// 读一行到 `buf`。按 `fill_buf` 返回的块先检查长度再追加，一行超限时不会
+/// 无界缓冲；`consume` 放在块借用结束之后。
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<LineOutcome> {
+    buf.clear();
+    let mut eof = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            eof = true;
+            break;
+        }
+        let (taken, has_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        // 换行符本身不计入单行上限。
+        let content_len = if has_newline { taken - 1 } else { taken };
+        if buf.len() + content_len > max_line_bytes {
+            return Ok(LineOutcome::Overflow);
+        }
+        buf.extend_from_slice(&available[..taken]);
+        reader.consume(taken);
+        if has_newline {
+            break;
+        }
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    if eof && buf.is_empty() {
+        Ok(LineOutcome::Eof)
+    } else {
+        Ok(LineOutcome::Line)
     }
 }
 
@@ -539,4 +654,53 @@ async fn probe_version(program: &str, prefix_args: &[String]) -> Option<String> 
     text.lines()
         .find(|l| !l.trim().is_empty())
         .map(|l| l.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader as TokioBufReader;
+
+    async fn read_all(input: &[u8], capacity: usize, max: usize) -> (Vec<Vec<u8>>, bool) {
+        let mut reader = TokioBufReader::with_capacity(capacity, input);
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut buf, max)
+                .await
+                .expect("read bounded line")
+            {
+                LineOutcome::Line => lines.push(buf.clone()),
+                LineOutcome::Eof => return (lines, false),
+                LineOutcome::Overflow => return (lines, true),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_lines_strip_crlf_keep_empty_and_final_unterminated_line() {
+        let (lines, overflow) = read_all(b"\r\nabc\r\n\n{\"type\":\"x\"}\nlast", 4, 1024).await;
+        assert!(!overflow);
+        assert_eq!(
+            lines,
+            vec![
+                b"".to_vec(),
+                b"abc".to_vec(),
+                b"".to_vec(),
+                b"{\"type\":\"x\"}".to_vec(),
+                b"last".to_vec(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_allows_exact_limit_and_flags_one_byte_over() {
+        let (lines, overflow) = read_all(b"12345678\nrest", 3, 8).await;
+        assert!(!overflow);
+        assert_eq!(lines, vec![b"12345678".to_vec(), b"rest".to_vec()]);
+
+        let (lines, overflow) = read_all(b"ok\n123456789\n", 4, 8).await;
+        assert!(overflow);
+        assert_eq!(lines, vec![b"ok".to_vec()]);
+    }
 }

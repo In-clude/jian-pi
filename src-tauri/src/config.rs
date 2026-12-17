@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -169,14 +170,23 @@ pub fn load(root: &Path) -> AppConfig {
 }
 
 pub fn save(root: &Path, cfg: &AppConfig) -> Result<(), String> {
+    static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let path = config_path(root);
-    let tmp = root.join("config.json.tmp");
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    if path.exists() {
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    // 唯一临时名避免并发保存互相踩踏；rename 直接覆盖旧文件，
+    // 不再先删旧配置，这样写入或替换失败时旧配置仍然完整。
+    let seq = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("config.json.{}.{}.tmp", std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 impl AppConfig {
@@ -207,5 +217,47 @@ mod tests {
 
         let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
         assert!(!cfg.system.autostart);
+    }
+
+    #[test]
+    fn save_replaces_content_and_leaves_no_temp_files() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn unique_dir(base: &Path) -> PathBuf {
+            base.join(format!("jianpi-config-test-{}", uuid::Uuid::new_v4()))
+        }
+
+        let mut dir = TempDir(unique_dir(&std::env::temp_dir()));
+        if let Err(e) = fs::create_dir_all(&dir.0) {
+            // DSH 的受控子进程可能写不了 %TEMP%；退回本 crate 的 target/（已被忽略）。
+            eprintln!("cannot create temp test dir ({e}); falling back to target/");
+            dir = TempDir(unique_dir(
+                &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"),
+            ));
+            fs::create_dir_all(&dir.0)
+                .unwrap_or_else(|e| panic!("create test dir {}: {e}", dir.0.display()));
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.agent.thinking = "low".into();
+        save(&dir.0, &cfg).expect("first save");
+        cfg.agent.thinking = "high".into();
+        cfg.agent.session_id = "newest".into();
+        save(&dir.0, &cfg).expect("second save");
+
+        let loaded = load(&dir.0);
+        assert_eq!(loaded.agent.thinking, "high");
+        assert_eq!(loaded.agent.session_id, "newest");
+
+        let names: Vec<String> = fs::read_dir(&dir.0)
+            .expect("read test dir")
+            .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json".to_string()], "unexpected files: {names:?}");
     }
 }
