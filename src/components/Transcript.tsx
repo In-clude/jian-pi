@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { ChatMessage } from "../types";
+import type { ApprovalBlock, ApprovalDecision, ChatMessage } from "../types";
 import { Markdown } from "./Markdown";
 
 export function ThinkingView({
@@ -31,9 +31,11 @@ export function ThinkingView({
 export function MessageView({
   message,
   onToggleThinking,
+  onApprovalDecision,
 }: {
   message: ChatMessage;
   onToggleThinking: (messageId: string, index: number) => void;
+  onApprovalDecision: (confirmId: string, decision: ApprovalDecision) => void;
 }) {
   const [expandedTool, setExpandedTool] = useState<Record<string, boolean>>({});
   const roleLabel =
@@ -66,6 +68,15 @@ export function MessageView({
               />
             );
           }
+          if (block.kind === "approval") {
+            return (
+              <ApprovalView
+                key={`approval-${block.id}`}
+                block={block}
+                onDecision={onApprovalDecision}
+              />
+            );
+          }
           const open = expandedTool[block.id] ?? false;
           return (
             <div key={block.id} class={`tool ${block.state}`}>
@@ -93,12 +104,95 @@ export function MessageView({
   );
 }
 
+function riskLabel(risk: string | undefined): string {
+  switch (risk) {
+    case "read":
+      return "读取";
+    case "write":
+      return "写入";
+    case "execute":
+      return "执行";
+    default:
+      return risk ?? "";
+  }
+}
+
+function approvalResolvedLabel(block: ApprovalBlock): string {
+  switch (block.state) {
+    case "allow":
+      return "已允许一次";
+    case "always":
+      return "本次会话始终允许";
+    case "deny":
+      return "已拒绝";
+    case "timeout":
+      if (block.reason === "timeout") return "等待超时，已自动拒绝";
+      return "审批已取消（不会执行）";
+    default:
+      return "";
+  }
+}
+
+function ApprovalView({
+  block,
+  onDecision,
+}: {
+  block: ApprovalBlock;
+  onDecision: (confirmId: string, decision: ApprovalDecision) => void;
+}) {
+  const pending = block.state === "pending";
+  return (
+    <div class={`approval state-${block.state}`} role="group" aria-label="操作审批">
+      <div class="approval-head">
+        <span class="approval-title">需要确认 · {block.action}</span>
+        {block.risk && <span class="approval-risk">{riskLabel(block.risk)}</span>}
+      </div>
+      <div class="approval-summary">{block.summary || "（无摘要）"}</div>
+      {pending ? (
+        <div class="approval-actions">
+          <button
+            type="button"
+            class="btn approval-allow"
+            onClick={() => onDecision(block.id, "allow")}
+          >
+            允许一次
+          </button>
+          <button
+            type="button"
+            class="btn approval-deny"
+            onClick={() => onDecision(block.id, "deny")}
+          >
+            拒绝
+          </button>
+          <button
+            type="button"
+            class="btn approval-always"
+            disabled={!block.alwaysScope}
+            title={
+              block.alwaysScope
+                ? `本会话始终允许（范围：${block.alwaysScope}）`
+                : "gaiacpp 未提供“始终允许”范围"
+            }
+            onClick={() => onDecision(block.id, "always")}
+          >
+            本次会话始终允许
+          </button>
+        </div>
+      ) : (
+        <div class="approval-resolved">{approvalResolvedLabel(block)}</div>
+      )}
+    </div>
+  );
+}
+
 export function Transcript({
   messages,
   onToggleThinking,
+  onApprovalDecision,
 }: {
   messages: ChatMessage[];
   onToggleThinking: (messageId: string, index: number) => void;
+  onApprovalDecision: (confirmId: string, decision: ApprovalDecision) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const lastLen = useRef(0);
@@ -106,11 +200,14 @@ export function Transcript({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (messages.length !== lastLen.current) {
-      lastLen.current = messages.length;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const gainedMessage = messages.length !== lastLen.current;
+    lastLen.current = messages.length;
+    // 工具卡片、审批卡片和流式正文都在同一条消息里增长；只要用户贴近底部就跟随。
+    if (gainedMessage || nearBottom) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length]);
+  }, [messages]);
 
   return (
     <div class="transcript" ref={ref}>
@@ -120,7 +217,12 @@ export function Transcript({
         </div>
       )}
       {messages.map((m) => (
-        <MessageView key={m.id} message={m} onToggleThinking={onToggleThinking} />
+        <MessageView
+          key={m.id}
+          message={m}
+          onToggleThinking={onToggleThinking}
+          onApprovalDecision={onApprovalDecision}
+        />
       ))}
     </div>
   );

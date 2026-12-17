@@ -1,4 +1,4 @@
-import type { CommandContext } from "../types";
+import type { CommandContext, CoreName } from "../types";
 import { clearMessages } from "../store";
 
 export type CommandSource = "app" | "pi" | "extension" | "skill" | "template" | "cli";
@@ -103,6 +103,32 @@ const phase1Commands: CommandSpec[] = [
   { name: "key", summary: "设置 API Key（掩码输入）", args: "<provider>", source: "app" },
   { name: "autostart", summary: "开机自启开关", args: "[on|off]", source: "app" },
 ];
+
+/** gaiacpp --stdio 首版开放的仅这些命令；其余必须明确提示不支持，不能转成 prompt。 */
+export const GAIACPP_COMMANDS: readonly string[] = [
+  "help",
+  "new",
+  "abort",
+  "model",
+  "models",
+  "key",
+  "reload",
+  "clear",
+  "quit",
+  "doctor",
+];
+
+export function commandSupportedByCore(name: string, core: CoreName): boolean {
+  if (core !== "gaiacpp") return true;
+  return GAIACPP_COMMANDS.includes(name.toLowerCase());
+}
+
+export function unsupportedCoreMessage(name: string, core: CoreName): string {
+  if (core === "gaiacpp") {
+    return `/${name}：gaiacpp 内核不支持该命令。请切换到 Pi 内核后使用。`;
+  }
+  return `/${name} 尚未实现。`;
+}
 
 export function allCommands(): CommandSpec[] {
   return [...appCommands, ...phase1Commands];

@@ -2,7 +2,7 @@
 
 **项目目标：轻量化的个人电脑助手。**
 
-基于 Pi 核心 + Tauri 2 + Preact 构建，当前处于 **Phase 0 / Phase 1** 实现中。
+基于 Pi / gaiacpp 双可选内核 + Tauri 2 + Preact 构建，当前完成 **Phase 0 / Phase 1** 与 **Phase 1.5** 的 gaiacpp 可选内核适配；Pi 仍是默认内核。
 
 ![简 Pi 界面一览：Phase 1 单对话框、Release 构建、斜杠命令菜单、API Key 掩码输入、托盘不可用提示](docs/screenshots/overview.png)
 
@@ -12,14 +12,16 @@
 - 圆球状态组件、思考折叠组件、工具卡片
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
+- gaiacpp 可选内核适配：`core = "gaiacpp"` 时通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、中止、模型切换、`/new`、前端历史显示恢复；不改 Pi 默认路径
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：16 个前端单元测试、4 个 Rust 单元测试通过；`cargo check` 通过；NSIS 安装包构建通过
+- 测试：25 个前端单元测试、13 个 Rust 单元 / 假子进程集成测试通过；`cargo check` 通过；NSIS 安装包构建通过（发布构建产物见下方）
 
 ## 未完成（按计划）
 
+Phase 1.5 后续：gaiacpp daemon sidecar / 自动下载托管二进制 / 真实多轮长程验收（当前只支持 `--stdio` 且 Pi 保持默认）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
 Phase 2：DeepSeek 在线 ASR/TTS、圆球四态语音联动
 Phase 3：独立自动化 Edge（CDP、专用 profile、`/browser`）；对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 Phase 4：自我改进（guardian/memory/self、干跑、回滚）
@@ -53,13 +55,51 @@ npm run tauri dev
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
 - `/model`、`/thinking` 成功后会写回配置（`agent.defaultProvider` / `agent.defaultModel` / `agent.thinking`），重启应用或 `/new` 时自动重新应用
 - `/new` 会清空当前显示并新建会话，同时沿用已保存的模型与思考等级
-- `/doctor`：查看数据目录、Pi 路径、运行状态与配置
+- `/doctor`：查看数据目录、Pi / gaiacpp 路径、当前内核运行状态与配置
 - `/autostart`：查看开机自启状态；`/autostart on` 开启（默认关闭），`/autostart off` 关闭
+
+## 可选内核 gaiacpp
+
+默认 `core` 为 `"pi"`。要试用 gaiacpp，准备 [amd/gaia](https://github.com/amd/gaia) v0.28.0 的 Windows 二进制，然后在 `config.json` 中选内核：
+
+```json
+{
+  "core": "gaiacpp",
+  "gaiacpp": {
+    "binary": "",
+    "managedVersion": "0.28.0",
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "baseUrl": "https://api.deepseek.com/v1",
+    "workspace": "",
+    "ctxSize": 131072,
+    "maxTokens": 8192,
+    "effort": ""
+  }
+}
+```
+
+- 二进制查找顺序：`gaiacpp.binary` → 环境变量 `JIANPI_GAIACPP_BIN` → `<数据目录>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → `PATH`；启动前用 `--version` 校验 `managedVersion`
+- 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`（`effort` 非空时追加 `--effort`）；不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 密钥仍存 Windows 凭据管理器：先用 `/key deepseek` 设置（或设置环境变量 `DEEPSEEK_API_KEY`），只注入子进程环境；`GAIA_HOME` 固定在 `<数据目录>/gaiacpp/home`，不读写 `~/.gaia`
+- `baseUrl` 必须以 `/v1` 结尾；`effort` 通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
+- gaiacpp 模式首版只开放：普通对话、`/new`、`/abort`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。在 Pi 模式下可用 `/set core gaiacpp` 后 `/reload` 切换；切回 Pi 请把 `config.json` 的 `core` 改回 `"pi"` 后重启
+- `/model <id>` 发送 `"/model <id>"` 并在成功后写回 `gaiacpp.model`；`/model`（或 `/models`）发送 `"/model"` 列举。中断用 `/abort`，不支持 steer / follow-up
+- gaiacpp 进程不跨应用重启保存上下文；首版只恢复前端保存在本地的显示历史
+- 真实 gaiacpp 冒烟需显式开启，不进入默认测试：
+
+```powershell
+$env:JIANPI_GAIACPP_BIN = "D:\path\to\gaiacpp.exe"
+$env:JIANPI_GAIACPP_REAL_SMOKE = "1"
+cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture
+```
+
+本地 OpenAI 兼容 mock 可用 `JIANPI_GAIACPP_SMOKE_BASE_URL` / `JIANPI_GAIACPP_SMOKE_MODEL` 覆盖地址和模型；不要把真实 Key 发到不可信的 mock 服务。
 
 ## 目录
 
 - `src/`：Preact 前端（单对话框）
-- `src-tauri/`：Rust 宿主、Pi RPC 客户端、配置、托盘
+- `src-tauri/`：Rust 宿主、Pi RPC / gaiacpp stdio 客户端、配置、托盘
 - `agent-seed/`：后续能力层种子（尚未接入）
 - `docs/`：后续文档
 
@@ -101,7 +141,8 @@ npm run release
 ## 已知限制
 
 - Pi 未配置模型 Key 时，对话会返回 “No API key found”；先 `/key deepseek`。
-- 当前使用已安装的 Pi（`pi.cmd` / `pi.exe`）；自动下载运行时尚未实现。
+- 当前使用已安装的 Pi（`pi.cmd` / `pi.exe`）；gaiacpp 使用已配置/放置的二进制；两者自动下载运行时尚未实现，安装包暂未随包内置 gaiacpp。
+- gaiacpp `--stdio` 没有 steer/follow-up、持久 `get_messages` 和运行中思考切换，daemon HTTP+SSE sidecar 尚未启用；恢复显示历史不等于恢复模型上下文。
 - `/voice`、`/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。
 - 在 DSH 的受控子进程中启动时，应用进程会被限制写入 `%LOCALAPPDATA%` 和 HKCU Run，此时会自动
   回退到 exe 同目录的 `JianPiData`；从桌面/开始菜单正常启动不需要。数据目录和 WebView 数据目录

@@ -11,6 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 
 use crate::config::{self, AppConfig};
+use crate::gaiacpp::GaiaCppRuntime;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -43,19 +44,26 @@ struct Inner {
 pub struct Runtime {
     app: AppHandle,
     root: PathBuf,
-    cfg: RwLock<AppConfig>,
+    cfg: Arc<RwLock<AppConfig>>,
     inner: Mutex<Inner>,
     pending: std::sync::Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    gaiacpp: Arc<GaiaCppRuntime>,
 }
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 impl Runtime {
     pub fn new(app: AppHandle, root: PathBuf, cfg: AppConfig) -> Self {
+        let cfg = Arc::new(RwLock::new(cfg));
+        let gaiacpp = Arc::new(GaiaCppRuntime::new(
+            app.clone(),
+            root.clone(),
+            Arc::clone(&cfg),
+        ));
         Self {
             app,
             root,
-            cfg: RwLock::new(cfg),
+            cfg,
             inner: Mutex::new(Inner {
                 child: None,
                 stdin_tx: None,
@@ -64,6 +72,7 @@ impl Runtime {
                 location: None,
             }),
             pending: std::sync::Mutex::new(HashMap::new()),
+            gaiacpp,
         }
     }
 
@@ -72,18 +81,40 @@ impl Runtime {
     }
 
     pub async fn replace_config(&self, cfg: AppConfig) -> Result<(), String> {
+        let mut cfg = cfg;
+        cfg.normalize_core()?;
+        let old_core = self.config().await.core;
         config::save(&self.root, &cfg)?;
         *self.cfg.write().await = cfg;
+        if old_core != self.config().await.core {
+            // 两种内核不能同时存活；切换配置后停掉旧进程，由 /reload 或重启启动新内核。
+            self.stop_pi_internal().await;
+            let _ = self.gaiacpp.stop().await;
+        }
         Ok(())
     }
 
+    async fn is_gaiacpp(&self) -> bool {
+        self.cfg.read().await.is_gaiacpp()
+    }
+
     pub async fn snapshot(&self) -> Value {
+        let cfg = self.cfg.read().await.clone();
+        if cfg.is_gaiacpp() {
+            let mut snap = self.gaiacpp.snapshot().await;
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("dataDir".into(), json!(self.root));
+                obj.insert("core".into(), json!("gaiacpp"));
+            }
+            return snap;
+        }
         let inner = self.inner.lock().await;
         json!({
             "state": inner.state.clone(),
             "detail": inner.detail.clone(),
             "location": inner.location.clone(),
             "dataDir": self.root,
+            "core": "pi",
         })
     }
 
@@ -101,6 +132,35 @@ impl Runtime {
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            // 先确保旧 Pi 进程不会和新内核同时存在。
+            let pi_active = {
+                let inner = self.inner.lock().await;
+                matches!(
+                    inner.state,
+                    RuntimeState::Starting | RuntimeState::Ready | RuntimeState::Busy
+                )
+            };
+            if pi_active {
+                self.stop_pi_internal().await;
+            }
+            let gaia = Arc::clone(&self.gaiacpp);
+            return gaia.start().await;
+        }
+        let gaia_active = {
+            let snap = self.gaiacpp.snapshot().await;
+            matches!(
+                snap.get("state").and_then(Value::as_str),
+                Some("starting" | "ready" | "busy")
+            )
+        };
+        if gaia_active {
+            let _ = self.gaiacpp.stop().await;
+        }
+        self.start_pi().await
+    }
+
+    async fn start_pi(self: &Arc<Self>) -> Result<Value, String> {
         {
             let inner = self.inner.lock().await;
             if matches!(
@@ -112,7 +172,7 @@ impl Runtime {
             }
         }
 
-        self.stop_internal().await;
+        self.stop_pi_internal().await;
 
         let mut cfg = self.cfg.write().await.clone();
         if cfg.agent.session_id.trim().is_empty() {
@@ -126,7 +186,7 @@ impl Runtime {
             Ok(value) => Ok(value),
             Err(e) => {
                 // Starting 不能是终态：停掉可能已拉起的子进程后落到 Failed，允许重试。
-                self.stop_internal().await;
+                self.stop_pi_internal().await;
                 self.set_state(RuntimeState::Failed, format!("Pi 启动失败：{e}"))
                     .await;
                 Err(e)
@@ -406,6 +466,9 @@ impl Runtime {
     }
 
     pub async fn command(&self, mut cmd: Value, timeout: Duration) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 Pi RPC 命令".into());
+        }
         let id = uuid::Uuid::new_v4().to_string();
         cmd["id"] = Value::String(id.clone());
         let (tx, rx) = oneshot::channel();
@@ -437,6 +500,9 @@ impl Runtime {
     }
 
     pub async fn send_raw(&self, value: Value) -> Result<(), String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 Pi 扩展 UI 协议".into());
+        }
         let line = serde_json::to_string(&value).map_err(|e| e.to_string())? + "\n";
         let sender = {
             let inner = self.inner.lock().await;
@@ -447,6 +513,10 @@ impl Runtime {
     }
 
     pub async fn submit(&self, text: &str, mode: Option<&str>) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            let gaia = Arc::clone(&self.gaiacpp);
+            return gaia.submit(text, mode).await;
+        }
         let busy = {
             let inner = self.inner.lock().await;
             matches!(inner.state, RuntimeState::Busy)
@@ -477,11 +547,21 @@ impl Runtime {
     }
 
     pub async fn abort(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return self.gaiacpp.abort().await;
+        }
         self.command(json!({"type":"abort"}), Duration::from_secs(60))
             .await
     }
 
     pub async fn new_session(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return self.gaiacpp.new_session().await;
+        }
+        self.new_session_pi().await
+    }
+
+    async fn new_session_pi(&self) -> Result<Value, String> {
         let data = self
             .command(json!({"type":"new_session"}), Duration::from_secs(30))
             .await?;
@@ -502,7 +582,99 @@ impl Runtime {
         Ok(data)
     }
 
-    pub async fn stop_internal(&self) {
+    pub async fn tool_decision(&self, confirm_id: &str, decision: &str) -> Result<Value, String> {
+        if !self.is_gaiacpp().await {
+            return Err("当前内核是 Pi，不支持 gaiacpp 审批回执".into());
+        }
+        self.gaiacpp.decide(confirm_id, decision).await
+    }
+
+    pub async fn get_state(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Ok(self.snapshot().await);
+        }
+        self.command(json!({"type":"get_state"}), Duration::from_secs(15))
+            .await
+    }
+
+    pub async fn get_messages(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 get_messages；历史只由前端持久化保存".into());
+        }
+        self.command(json!({"type":"get_messages"}), Duration::from_secs(20))
+            .await
+    }
+
+    pub async fn set_model(&self, provider: &str, model_id: &str) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            let gaia = Arc::clone(&self.gaiacpp);
+            return gaia.set_model(model_id).await;
+        }
+        self.command(
+            json!({"type":"set_model","provider":provider,"modelId":model_id}),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    pub async fn get_models(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 get_models；请发送 /model 查询列表".into());
+        }
+        self.command(
+            json!({"type":"get_available_models"}),
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn set_thinking(&self, level: &str) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err(
+                "gaiacpp 内核不支持运行中切换思考等级；请修改 gaiacpp.effort 后执行 /reload".into(),
+            );
+        }
+        self.command(
+            json!({"type":"set_thinking_level","level":level}),
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
+    pub async fn get_commands(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Ok(json!({ "commands": [] }));
+        }
+        self.command(
+            json!({"type":"get_commands"}),
+            Duration::from_secs(15),
+        )
+        .await
+    }
+
+    pub async fn bash(&self, command: &str) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 /bash 命令；请改用普通对话让 gaiacpp 调用工具".into());
+        }
+        self.command(
+            json!({"type":"bash","command":command}),
+            Duration::from_secs(300),
+        )
+        .await
+    }
+
+    pub async fn compact(&self) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 /compact 命令".into());
+        }
+        self.command(
+            json!({"type":"compact"}),
+            Duration::from_secs(300),
+        )
+        .await
+    }
+
+    async fn stop_pi_internal(&self) {
         let (child, sender) = {
             let mut inner = self.inner.lock().await;
             (inner.child.take(), inner.stdin_tx.take())
@@ -516,12 +688,13 @@ impl Runtime {
     }
 
     pub async fn stop(&self) -> Result<Value, String> {
-        self.stop_internal().await;
+        self.stop_pi_internal().await;
+        let _ = self.gaiacpp.stop().await;
         Ok(self.snapshot().await)
     }
 }
 
-enum LineOutcome {
+pub(crate) enum LineOutcome {
     /// 取到一行；换行符与可选 `\r` 已去掉，内容可能为空。
     Line,
     /// 单行内容超过上限；`buf` 中没有追加超限的字节。
@@ -532,7 +705,7 @@ enum LineOutcome {
 
 /// 读一行到 `buf`。按 `fill_buf` 返回的块先检查长度再追加，一行超限时不会
 /// 无界缓冲；`consume` 放在块借用结束之后。
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_line_bytes: usize,

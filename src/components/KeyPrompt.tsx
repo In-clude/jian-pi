@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { call } from "../ipc";
-import { appendSystem, keyPrompt } from "../store";
+import { activeCore, appendSystem, keyPrompt } from "../store";
 
 export function KeyPrompt() {
   const provider = keyPrompt.value;
@@ -28,7 +28,8 @@ export function KeyPrompt() {
       const secretName = provider === "opencode-go" ? "provider/opencode" : `provider/${provider}`;
       await call("secret_set", { name: secretName, value: value.trim() });
       await call("agent_restart").catch(() => undefined);
-      appendSystem(`已保存 ${provider} 的 API Key（重启 Pi 后生效）。`, "密钥");
+      const coreLabel = activeCore.value === "gaiacpp" ? "gaiacpp" : "Pi";
+      appendSystem(`已保存 ${provider} 的 API Key（重启 ${coreLabel} 内核后生效）。`, "密钥");
       keyPrompt.value = null;
       setValue("");
     } catch (e) {

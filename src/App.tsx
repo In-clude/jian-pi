@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { allCommands, findCommand, type CommandSpec } from "./commands/registry";
-import { parseSlashCommand, tokenizeArgs } from "./commands/parse";
-import { initAgent, disposeAgent, submitUserText, loadDynamicCommands } from "./agent";
 import {
+  allCommands,
+  commandSupportedByCore,
+  findCommand,
+  unsupportedCoreMessage,
+  type CommandSpec,
+} from "./commands/registry";
+import { parseSlashCommand, tokenizeArgs } from "./commands/parse";
+import {
+  initAgent,
+  disposeAgent,
+  submitUserText,
+  loadDynamicCommands,
+  respondApproval,
+  restartCore,
+} from "./agent";
+import {
+  activeCore,
   appendSystem,
   clearMessages,
   dynamicCommands,
@@ -12,6 +26,7 @@ import {
   orbState,
 } from "./store";
 import { call, isTauri } from "./ipc";
+import type { ApprovalDecision } from "./types";
 import { ChatHeader } from "./components/ChatHeader";
 import { Composer } from "./components/Composer";
 import { KeyPrompt } from "./components/KeyPrompt";
@@ -73,6 +88,10 @@ export function App() {
         ),
       };
     });
+  }, []);
+
+  const decideApproval = useCallback((confirmId: string, decision: ApprovalDecision) => {
+    void respondApproval(confirmId, decision);
   }, []);
 
   const quit = useCallback(() => {
@@ -155,6 +174,10 @@ export function App() {
   }
 
   async function execute(cmd: CommandSpec, args: string): Promise<void> {
+    if (activeCore.value === "gaiacpp" && !commandSupportedByCore(cmd.name, "gaiacpp")) {
+      appendSystem(unsupportedCoreMessage(cmd.name, "gaiacpp"), "不支持");
+      return;
+    }
     const context = {
       input: args,
       appendSystem: (t: string) => appendSystem(t),
@@ -164,11 +187,25 @@ export function App() {
     };
     switch (cmd.name) {
       case "help": {
+        if (activeCore.value === "gaiacpp" && !args) {
+          const lines = allCommands()
+            .filter((c) => commandSupportedByCore(c.name, "gaiacpp"))
+            .map((c) => `/${c.name}${c.args ? " " + c.args : ""} — ${c.summary}`)
+            .join("\n");
+          appendSystem(
+            `当前内核：gaiacpp（首版只开放以下命令；其余命令会提示不支持）\n\n${lines}`,
+            "可用命令",
+          );
+          return;
+        }
         if (args) {
           const target = findCommand(args.trim().replace(/^\//, ""));
           if (target) {
+            const supported = commandSupportedByCore(target.name, activeCore.value);
             appendSystem(
-              `/${target.name}${target.args ? " " + target.args : ""}\n${target.summary}\n来源：${target.source}`,
+              `/${target.name}${target.args ? " " + target.args : ""}\n${target.summary}\n来源：${target.source}${
+                supported ? "" : "\n当前 gaiacpp 内核不支持该命令。"
+              }`,
               "帮助",
             );
           } else {
@@ -200,9 +237,26 @@ export function App() {
         return;
       }
       case "models":
+        if (activeCore.value === "gaiacpp") {
+          await call("agent_submit", { text: "/model" });
+          return;
+        }
         appendSystem(await listModels(args || undefined), "模型");
         return;
       case "model": {
+        if (activeCore.value === "gaiacpp") {
+          if (!args) {
+            await call("agent_submit", { text: "/model" });
+            return;
+          }
+          if (args === "next") {
+            appendSystem("gaiacpp 内核不支持 /model next；请用 /model <id> 指定。", "模型");
+            return;
+          }
+          await call("agent_set_model", { provider: "gaiacpp", modelId: args.trim() });
+          appendSystem(`已请求切换模型：${args.trim()}（等待 gaiacpp 确认）`, "模型");
+          return;
+        }
         if (!args) {
           appendSystem(await listModels(), "模型");
         } else if (args === "next") {
@@ -261,10 +315,18 @@ export function App() {
         await listDynamic();
         return;
       case "reload": {
-        appendSystem("正在重启 Pi 核心…", "重载");
-        await call("agent_restart");
-        await loadDynamicCommands();
-        appendSystem("Pi 核心已重启。", "重载");
+        const label = activeCore.value === "gaiacpp" ? "gaiacpp" : "Pi";
+        appendSystem(`正在重启 ${label} 核心…`, "重载");
+        const result = await restartCore();
+        if (result.changed) {
+          appendSystem(
+            `已切换到 ${result.core === "gaiacpp" ? "gaiacpp" : "Pi"} 内核；旧内核会话已隔离。`,
+            "重载",
+          );
+        } else {
+          if (activeCore.value !== "gaiacpp") await loadDynamicCommands();
+          appendSystem(`${label} 核心已重启。`, "重载");
+        }
         return;
       }
       case "doctor": {
@@ -272,8 +334,10 @@ export function App() {
         const tray = rec(await call<unknown>("tray_status"));
         appendSystem(
           pretty({
+            core: boot?.core,
             dataDir: boot?.dataDir,
             pi: boot?.pi,
+            gaiacpp: boot?.gaiacpp,
             runtime: boot?.runtime,
             tray,
             config: boot?.config,
@@ -323,7 +387,14 @@ export function App() {
         }
         cursor[last] = value;
         await call("config_set", { config: cfg });
-        appendSystem(`已设置 ${path} = ${JSON.stringify(value)}`, "配置");
+        if (path === "core") {
+          appendSystem(
+            `已设置 core = ${JSON.stringify(value)}。执行 /reload 后切换到新内核并隔离旧会话。`,
+            "配置",
+          );
+        } else {
+          appendSystem(`已设置 ${path} = ${JSON.stringify(value)}`, "配置");
+        }
         return;
       }
       case "voice":
@@ -470,7 +541,11 @@ export function App() {
   return (
     <div class="app">
       <ChatHeader orb={orbState.value} />
-      <Transcript messages={messages.value} onToggleThinking={toggleThinking} />
+      <Transcript
+        messages={messages.value}
+        onToggleThinking={toggleThinking}
+        onApprovalDecision={decideApproval}
+      />
       <Composer onSubmit={(v) => void submit(v)} onMic={toggleMic} micOn={micOn} />
       <KeyPrompt />
     </div>

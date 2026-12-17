@@ -1,0 +1,1931 @@
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+
+use crate::config::{self, AppConfig, GaiaCppConfig};
+use crate::runtime::{read_bounded_line, LineOutcome, RuntimeState, CREATE_NO_WINDOW};
+
+pub const AGENT_STATE_EVENT: &str = "agent:state";
+pub const GAIACPP_EVENT: &str = "agent:gaiacpp-event";
+
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
+const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const STDERR_TAIL_LINES: usize = 12;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GaiaCppLocation {
+    pub program: String,
+    pub prefix_args: Vec<String>,
+    pub display: String,
+    pub version: Option<String>,
+    pub expected_version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub startup_timeout: Duration,
+    pub approval_timeout: Duration,
+    pub stop_grace: Duration,
+    pub max_line_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            stop_grace: DEFAULT_STOP_GRACE,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingApproval {
+    confirm_id: String,
+    action: String,
+    summary: String,
+    risk: Option<String>,
+    always_scope: Option<String>,
+    created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+enum QueryKind {
+    Chat,
+    ModelList,
+    ModelSwitch(String),
+}
+
+impl QueryKind {
+    fn label(&self) -> &'static str {
+        match self {
+            QueryKind::Chat => "chat",
+            QueryKind::ModelList => "model_list",
+            QueryKind::ModelSwitch(_) => "model_switch",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveQuery {
+    kind: QueryKind,
+    aborted: bool,
+}
+
+struct Inner {
+    child: Option<Child>,
+    stdin_tx: Option<mpsc::Sender<String>>,
+    state: RuntimeState,
+    detail: String,
+    location: Option<GaiaCppLocation>,
+    generation: u64,
+    active_query: Option<ActiveQuery>,
+    pending_approvals: HashMap<String, PendingApproval>,
+    stderr_tail: VecDeque<String>,
+}
+
+pub struct GaiaCppRuntime {
+    app: Option<AppHandle>,
+    root: PathBuf,
+    cfg: Arc<RwLock<AppConfig>>,
+    inner: Mutex<Inner>,
+    limits: Limits,
+    #[cfg(test)]
+    events: Option<mpsc::UnboundedSender<(String, Value)>>,
+    #[cfg(test)]
+    key_override: Option<String>,
+}
+
+impl GaiaCppRuntime {
+    pub fn new(app: AppHandle, root: PathBuf, cfg: Arc<RwLock<AppConfig>>) -> Self {
+        Self {
+            app: Some(app),
+            root,
+            cfg,
+            inner: Mutex::new(Inner {
+                child: None,
+                stdin_tx: None,
+                state: RuntimeState::Stopped,
+                detail: "尚未启动".into(),
+                location: None,
+                generation: 0,
+                active_query: None,
+                pending_approvals: HashMap::new(),
+                stderr_tail: VecDeque::new(),
+            }),
+            limits: Limits::default(),
+            #[cfg(test)]
+            events: None,
+            #[cfg(test)]
+            key_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        root: PathBuf,
+        cfg: Arc<RwLock<AppConfig>>,
+        limits: Limits,
+        key_override: Option<String>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                app: None,
+                root,
+                cfg,
+                inner: Mutex::new(Inner {
+                    child: None,
+                    stdin_tx: None,
+                    state: RuntimeState::Stopped,
+                    detail: "尚未启动".into(),
+                    location: None,
+                    generation: 0,
+                    active_query: None,
+                    pending_approvals: HashMap::new(),
+                    stderr_tail: VecDeque::new(),
+                }),
+                limits,
+                events: Some(tx),
+                key_override,
+            }),
+            rx,
+        )
+    }
+
+    fn emit(&self, event: &str, payload: Value) {
+        #[cfg(test)]
+        if let Some(tx) = &self.events {
+            let _ = tx.send((event.to_string(), payload.clone()));
+        }
+        if let Some(app) = &self.app {
+            let _ = app.emit(event, payload);
+        }
+    }
+
+    fn emit_state(&self, state: &RuntimeState, detail: &str) {
+        self.emit(
+            AGENT_STATE_EVENT,
+            json!({ "state": state, "detail": detail }),
+        );
+    }
+
+    fn emit_approval_resolved(&self, confirm_id: &str, decision: &str, reason: &str) {
+        self.emit(
+            GAIACPP_EVENT,
+            json!({
+                "type": "approval_resolved",
+                "confirm_id": confirm_id,
+                "decision": decision,
+                "reason": reason,
+            }),
+        );
+    }
+
+    pub async fn snapshot(&self) -> Value {
+        let inner = self.inner.lock().await;
+        let mut pending: Vec<Value> = inner
+            .pending_approvals
+            .values()
+            .map(|p| {
+                json!({
+                    "confirm_id": p.confirm_id,
+                    "action": p.action,
+                    "summary": p.summary,
+                    "risk": p.risk,
+                    "always_scope": p.always_scope,
+                    "waiting_seconds": p.created_at.elapsed().as_secs(),
+                })
+            })
+            .collect();
+        pending.sort_by(|a, b| {
+            a.get("confirm_id")
+                .and_then(Value::as_str)
+                .cmp(&b.get("confirm_id").and_then(Value::as_str))
+        });
+        json!({
+            "state": inner.state,
+            "detail": inner.detail,
+            "location": inner.location,
+            "activeQuery": inner.active_query.as_ref().map(|q| q.kind.label()),
+            "pendingApprovals": pending,
+            "stderrTail": inner.stderr_tail.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    async fn set_state(&self, state: RuntimeState, detail: impl Into<String>) {
+        let detail = detail.into();
+        {
+            let mut inner = self.inner.lock().await;
+            inner.state = state.clone();
+            inner.detail = detail.clone();
+        }
+        self.emit_state(&state, &detail);
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<Value, String> {
+        {
+            let inner = self.inner.lock().await;
+            if matches!(
+                inner.state,
+                RuntimeState::Starting | RuntimeState::Ready | RuntimeState::Busy
+            ) {
+                drop(inner);
+                return Ok(self.snapshot().await);
+            }
+        }
+
+        let _ = self.teardown().await;
+        let cfg = self.cfg.read().await.clone();
+        self.set_state(RuntimeState::Starting, "正在启动 gaiacpp 核心")
+            .await;
+        match self.start_process(&cfg).await {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                let _ = self.teardown().await;
+                let detail = format!("gaiacpp 启动失败：{e}");
+                self.set_state(RuntimeState::Failed, detail).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_process(self: &Arc<Self>, cfg: &AppConfig) -> Result<Value, String> {
+        let location = locate(cfg, &self.root).await?;
+        let workspace = cfg.resolve_gaiacpp_workspace(&self.root);
+        std::fs::create_dir_all(&workspace)
+            .map_err(|e| format!("无法创建 gaiacpp workspace（{}）：{e}", workspace.display()))?;
+        let gaia_home = self.root.join("gaiacpp").join("home");
+        std::fs::create_dir_all(&gaia_home)
+            .map_err(|e| format!("无法创建 GAIA_HOME（{}）：{e}", gaia_home.display()))?;
+
+        let (env_name, secret_name) = cfg.gaiacpp.key_env()?;
+        let args = build_args(&cfg.gaiacpp, &workspace, env_name)?;
+        let key = self.resolve_api_key(&env_name, &secret_name)?;
+
+        let mut cmd = Command::new(&location.program);
+        cmd.args(&location.prefix_args)
+            .args(&args)
+            .current_dir(&workspace)
+            .env("GAIA_HOME", &gaia_home)
+            .env("GAIA_RESEND_REASONING", "1")
+            .env("GAIA_REASONING_BUDGET", "32768")
+            // 密钥只通过子进程环境注入，不进入命令行、配置、日志或对话。
+            .env(env_name, key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!("无法启动 gaiacpp（{}）：{e}", location.program)
+        })?;
+        let stdin = child.stdin.take().ok_or("gaiacpp stdin 不可用")?;
+        let stdout = child.stdout.take().ok_or("gaiacpp stdout 不可用")?;
+        let stderr = child.stderr.take().ok_or("gaiacpp stderr 不可用")?;
+
+        let (tx, mut rx) = mpsc::channel::<String>(128);
+        tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<Value, String>>();
+        let generation = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1);
+            let generation = inner.generation;
+            inner.child = Some(child);
+            inner.stdin_tx = Some(tx);
+            inner.location = Some(location.clone());
+            inner.active_query = None;
+            inner.pending_approvals.clear();
+            inner.stderr_tail.clear();
+            generation
+        };
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.read_stdout(stdout, generation, Some(ready_tx)).await;
+        });
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.read_stderr(stderr, generation).await;
+        });
+
+        match tokio::time::timeout(self.limits.startup_timeout, ready_rx).await {
+            Ok(Ok(Ok(status))) => self.finish_start(generation, status, location).await,
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("gaiacpp 启动过程中响应通道关闭".into()),
+            Err(_) => Err(format!(
+                "gaiacpp 启动超时（{} 毫秒内未收到 status）",
+                self.limits.startup_timeout.as_millis()
+            )),
+        }
+    }
+
+    async fn finish_start(
+        self: &Arc<Self>,
+        generation: u64,
+        status: Value,
+        location: GaiaCppLocation,
+    ) -> Result<Value, String> {
+        let detail = "gaiacpp 核心已就绪".to_string();
+        let ready = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation {
+                Err("gaiacpp 启动过程中进程状态已变化".to_string())
+            } else if inner.state != RuntimeState::Starting {
+                Err(inner.detail.clone())
+            } else {
+                inner.state = RuntimeState::Ready;
+                inner.detail = detail.clone();
+                Ok(())
+            }
+        };
+        ready?;
+        self.emit_state(&RuntimeState::Ready, &detail);
+        Ok(json!({
+            "state": RuntimeState::Ready,
+            "location": location,
+            "status": status,
+            "core": "gaiacpp",
+        }))
+    }
+
+    fn resolve_api_key(&self, env_name: &str, secret_name: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(key) = &self.key_override {
+            return Ok(key.clone());
+        }
+        if let Ok(key) = crate::secrets::get(secret_name) {
+            if !key.trim().is_empty() {
+                return Ok(key);
+            }
+        }
+        if let Ok(key) = std::env::var(env_name) {
+            if !key.trim().is_empty() {
+                return Ok(key);
+            }
+        }
+        let provider = secret_name.strip_prefix("provider/").unwrap_or(secret_name);
+        Err(format!(
+            "未找到 API Key：Windows 凭据 {secret_name} 不存在且环境变量 {env_name} 未设置；请先用 /key {provider} 设置"
+        ))
+    }
+
+    async fn read_stdout(
+        self: Arc<Self>,
+        stdout: tokio::process::ChildStdout,
+        generation: u64,
+        mut ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
+    ) {
+        let max_line_bytes = self.limits.max_line_bytes;
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::<u8>::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut buf, max_line_bytes).await {
+                Ok(LineOutcome::Line) => {
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let value: Value = match serde_json::from_slice(&buf) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!("invalid gaiacpp record: {e}");
+                            continue;
+                        }
+                    };
+                    self.handle_record(value, generation, &mut ready_tx).await;
+                }
+                Ok(LineOutcome::Eof) => {
+                    self.handle_eof(generation, None, ready_tx).await;
+                    return;
+                }
+                Ok(LineOutcome::Overflow) => {
+                    self.handle_overflow(generation, ready_tx).await;
+                    return;
+                }
+                Err(e) => {
+                    self.handle_eof(generation, Some(format!("stdout 读取失败：{e}")), ready_tx)
+                        .await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn read_stderr(self: Arc<Self>, stderr: tokio::process::ChildStderr, generation: u64) {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = line.trim_end();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    tracing::info!("gaiacpp stderr: {text}");
+                    let mut inner = self.inner.lock().await;
+                    if inner.generation != generation {
+                        return;
+                    }
+                    if inner.stderr_tail.len() >= STDERR_TAIL_LINES {
+                        inner.stderr_tail.pop_front();
+                    }
+                    let clipped: String = text.chars().take(400).collect();
+                    inner.stderr_tail.push_back(clipped);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    async fn handle_record(
+        self: &Arc<Self>,
+        value: Value,
+        generation: u64,
+        ready_tx: &mut Option<oneshot::Sender<Result<Value, String>>>,
+    ) {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        {
+            let inner = self.inner.lock().await;
+            if inner.generation != generation {
+                return;
+            }
+        }
+
+        match kind {
+            "status" => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Ok(value.clone()));
+                }
+                self.emit(GAIACPP_EVENT, value);
+            }
+            "token" | "tool_call" | "tool_result" => {
+                self.emit(GAIACPP_EVENT, value);
+            }
+            "needs_confirmation" => {
+                let Some(confirm_id) = value
+                    .get("confirm_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                else {
+                    tracing::warn!("gaiacpp needs_confirmation without confirm_id; ignoring");
+                    return;
+                };
+                let action = str_field(&value, "action");
+                let summary = str_field(&value, "summary");
+                let risk = opt_str_field(&value, "risk");
+                let always_scope = opt_str_field(&value, "always_scope");
+                let inserted = {
+                    let mut inner = self.inner.lock().await;
+                    if inner.generation != generation {
+                        return;
+                    }
+                    if inner.pending_approvals.contains_key(&confirm_id) {
+                        false
+                    } else {
+                        inner.pending_approvals.insert(
+                            confirm_id.clone(),
+                            PendingApproval {
+                                confirm_id: confirm_id.clone(),
+                                action: action.clone(),
+                                summary: summary.clone(),
+                                risk: risk.clone(),
+                                always_scope: always_scope.clone(),
+                                created_at: Instant::now(),
+                            },
+                        );
+                        true
+                    }
+                };
+                if !inserted {
+                    tracing::warn!("duplicate gaiacpp confirm_id {confirm_id}; ignoring");
+                    return;
+                }
+                self.emit(GAIACPP_EVENT, value);
+                let this = Arc::clone(self);
+                let timeout = self.limits.approval_timeout;
+                tokio::spawn(async move {
+                    tokio::time::sleep(timeout).await;
+                    this.expire_approval(generation, confirm_id).await;
+                });
+            }
+            "final" => {
+                let (pending, active, detail, model_changed) = {
+                    let mut inner = self.inner.lock().await;
+                    if inner.generation != generation {
+                        return;
+                    }
+                    let pending: Vec<PendingApproval> = inner
+                        .pending_approvals
+                        .drain()
+                        .map(|(_, p)| p)
+                        .collect();
+                    let active = inner.active_query.take();
+                    let aborted = active.as_ref().map(|q| q.aborted).unwrap_or(false);
+                    let detail = if aborted {
+                        "已中止".to_string()
+                    } else {
+                        "gaiacpp 核心已就绪".to_string()
+                    };
+                    inner.state = RuntimeState::Ready;
+                    inner.detail = detail.clone();
+                    let model_changed = match active.as_ref().map(|q| &q.kind) {
+                        Some(QueryKind::ModelSwitch(model)) if !aborted => Some(model.clone()),
+                        _ => None,
+                    };
+                    (pending, active, detail, model_changed)
+                };
+                for p in pending {
+                    self.emit_approval_resolved(&p.confirm_id, "timeout", "turn_ended");
+                }
+                if let Some(model) = model_changed {
+                    let saved = {
+                        let mut cfg = self.cfg.write().await;
+                        cfg.gaiacpp.model = model.clone();
+                        config::save(&self.root, &cfg).map_err(|e| {
+                            tracing::warn!("failed to persist gaiacpp model {model}: {e}");
+                            e
+                        })
+                    };
+                    if saved.is_ok() {
+                        self.emit(
+                            GAIACPP_EVENT,
+                            json!({ "type": "model_changed", "model": model }),
+                        );
+                    }
+                }
+                let _ = active;
+                self.emit(GAIACPP_EVENT, value);
+                self.emit_state(&RuntimeState::Ready, &detail);
+            }
+            "error" => {
+                if let Some(tx) = ready_tx.take() {
+                    let detail = value
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("gaiacpp 启动失败")
+                        .to_string();
+                    let _ = tx.send(Err(detail));
+                    return;
+                }
+                let (pending, detail) = {
+                    let mut inner = self.inner.lock().await;
+                    if inner.generation != generation {
+                        return;
+                    }
+                    let pending: Vec<PendingApproval> = inner
+                        .pending_approvals
+                        .drain()
+                        .map(|(_, p)| p)
+                        .collect();
+                    let aborted = inner
+                        .active_query
+                        .take()
+                        .map(|q| q.aborted)
+                        .unwrap_or(false);
+                    let detail = if aborted {
+                        "已中止".to_string()
+                    } else {
+                        "gaiacpp 核心已就绪".to_string()
+                    };
+                    inner.state = RuntimeState::Ready;
+                    inner.detail = detail.clone();
+                    (pending, detail)
+                };
+                for p in pending {
+                    self.emit_approval_resolved(&p.confirm_id, "timeout", "turn_ended");
+                }
+                self.emit(GAIACPP_EVENT, value);
+                self.emit_state(&RuntimeState::Ready, &detail);
+            }
+            _ => {
+                self.emit(GAIACPP_EVENT, value);
+            }
+        }
+    }
+
+    async fn expire_approval(self: Arc<Self>, generation: u64, confirm_id: String) {
+        let sender = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation {
+                return;
+            }
+            if inner.pending_approvals.remove(&confirm_id).is_none() {
+                return;
+            }
+            inner.stdin_tx.clone()
+        };
+        if let Some(tx) = sender {
+            let line = json!({
+                "gaia_control": "tool_decision",
+                "decision": "timeout",
+                "confirm_id": confirm_id,
+            });
+            if let Ok(mut text) = serde_json::to_string(&line) {
+                text.push('\n');
+                let _ = tx.send(text).await;
+            }
+        }
+        self.emit_approval_resolved(&confirm_id, "timeout", "timeout");
+    }
+
+    async fn handle_overflow(
+        self: &Arc<Self>,
+        generation: u64,
+        ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
+    ) {
+        let detail = format!(
+            "gaiacpp 输出单行超过 {} 字节上限，已停止",
+            self.limits.max_line_bytes
+        );
+        let (child, sender, pending, new_generation) = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation {
+                return;
+            }
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.state = RuntimeState::Failed;
+            inner.detail = detail.clone();
+            inner.active_query = None;
+            let pending: Vec<PendingApproval> = inner
+                .pending_approvals
+                .drain()
+                .map(|(_, p)| p)
+                .collect();
+            (
+                inner.child.take(),
+                inner.stdin_tx.take(),
+                pending,
+                inner.generation,
+            )
+        };
+        tracing::error!("{detail}");
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(detail.clone()));
+        }
+        drop(sender);
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        for p in pending {
+            self.emit_approval_resolved(&p.confirm_id, "timeout", "process_exit");
+        }
+        let still_current = { self.inner.lock().await.generation == new_generation };
+        if still_current {
+            self.emit_state(&RuntimeState::Failed, &detail);
+        }
+    }
+
+    async fn handle_eof(
+        self: &Arc<Self>,
+        generation: u64,
+        read_error: Option<String>,
+        ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
+    ) {
+        let (child, sender, pending, stderr_tail) = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation {
+                return;
+            }
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.active_query = None;
+            // 先离开 Ready/Busy，避免子进程退出后的等待窗口里新 query 或 start 误判仍在运行。
+            inner.state = RuntimeState::Failed;
+            inner.detail = "gaiacpp 进程已退出，正在收尾…".into();
+            let pending: Vec<PendingApproval> = inner
+                .pending_approvals
+                .drain()
+                .map(|(_, p)| p)
+                .collect();
+            let stderr_tail: Vec<String> = inner.stderr_tail.iter().cloned().collect();
+            (
+                inner.child.take(),
+                inner.stdin_tx.take(),
+                pending,
+                stderr_tail,
+            )
+        };
+        drop(sender);
+
+        let mut exit_code = None;
+        if let Some(mut child) = child {
+            match tokio::time::timeout(self.limits.stop_grace, child.wait()).await {
+                Ok(Ok(status)) => exit_code = status.code(),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    let _ = child.kill().await;
+                    if let Ok(status) = child.wait().await {
+                        exit_code = status.code();
+                    }
+                }
+            }
+        }
+
+        let reason = if let Some(err) = read_error {
+            format!("gaiacpp 进程异常退出：{err}")
+        } else {
+            match exit_code {
+                Some(0) => "gaiacpp 进程已退出（退出码 0）".to_string(),
+                Some(code) => format!("gaiacpp 进程异常退出（退出码 {code}）"),
+                None => "gaiacpp 进程异常退出（无退出码）".to_string(),
+            }
+        };
+        let detail = match stderr_tail.last() {
+            Some(line) if exit_code.map(|c| c != 0).unwrap_or(true) => {
+                format!("{reason}：{line}")
+            }
+            _ => reason,
+        };
+
+        let new_generation = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation.wrapping_add(1) {
+                // 新的一轮启动已经开始；旧进程的退出不能覆盖新状态。
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(detail.clone()));
+                }
+                return;
+            }
+            inner.state = RuntimeState::Failed;
+            inner.detail = detail.clone();
+            inner.generation
+        };
+        let _ = new_generation;
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(Err(detail.clone()));
+        }
+        for p in pending {
+            self.emit_approval_resolved(&p.confirm_id, "timeout", "process_exit");
+        }
+        self.emit_state(&RuntimeState::Failed, &detail);
+    }
+
+    async fn teardown(&self) -> Vec<PendingApproval> {
+        let (child, sender, pending) = {
+            let mut inner = self.inner.lock().await;
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.active_query = None;
+            let pending: Vec<PendingApproval> = inner
+                .pending_approvals
+                .drain()
+                .map(|(_, p)| p)
+                .collect();
+            inner.stderr_tail.clear();
+            (inner.child.take(), inner.stdin_tx.take(), pending)
+        };
+        drop(sender);
+        if let Some(mut child) = child {
+            if tokio::time::timeout(self.limits.stop_grace, child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        pending
+    }
+
+    pub async fn stop(&self) -> Result<Value, String> {
+        let pending = self.teardown().await;
+        for p in pending {
+            self.emit_approval_resolved(&p.confirm_id, "timeout", "stopped");
+        }
+        self.set_state(RuntimeState::Stopped, "已停止").await;
+        Ok(self.snapshot().await)
+    }
+
+    async fn submit_with_kind(
+        self: &Arc<Self>,
+        text: &str,
+        kind: QueryKind,
+    ) -> Result<Value, String> {
+        let sender = {
+            let mut inner = self.inner.lock().await;
+            match inner.state {
+                RuntimeState::Ready => {}
+                RuntimeState::Busy => {
+                    return Err(
+                        "gaiacpp 正在运行：请等待本轮完成，或先发送 /abort 中止后再发送".into(),
+                    )
+                }
+                RuntimeState::Starting => return Err("gaiacpp 正在启动，请稍候".into()),
+                _ => return Err("gaiacpp 尚未启动".into()),
+            }
+            let sender = inner.stdin_tx.clone().ok_or("gaiacpp 尚未启动")?;
+            inner.state = RuntimeState::Busy;
+            inner.detail = "运行中".into();
+            inner.active_query = Some(ActiveQuery {
+                kind,
+                aborted: false,
+            });
+            sender
+        };
+        // 先发状态事件再写 stdin，避免极快的 final 事件先于 Busy 到达界面。
+        self.emit_state(&RuntimeState::Busy, "运行中");
+        let line = json!({ "gaia_query": text }).to_string() + "\n";
+        if sender.send(line).await.is_err() {
+            let rolled_back = {
+                let mut inner = self.inner.lock().await;
+                if inner.state == RuntimeState::Busy {
+                    inner.state = RuntimeState::Ready;
+                    inner.detail = "gaiacpp 核心已就绪".into();
+                    inner.active_query = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if rolled_back {
+                self.emit_state(&RuntimeState::Ready, "gaiacpp 核心已就绪");
+            }
+            return Err("gaiacpp stdin 已关闭".into());
+        }
+        Ok(json!({ "accepted": true }))
+    }
+
+    pub async fn submit(
+        self: &Arc<Self>,
+        text: &str,
+        mode: Option<&str>,
+    ) -> Result<Value, String> {
+        if matches!(mode, Some("steer") | Some("follow")) {
+            return Err("gaiacpp 内核不支持插话 / steer / follow-up".into());
+        }
+        if text.trim().is_empty() {
+            return Err("消息不能为空".into());
+        }
+        let kind = classify_query(text);
+        self.submit_with_kind(text, kind).await
+    }
+
+    pub async fn set_model(self: &Arc<Self>, model_id: &str) -> Result<Value, String> {
+        let model = model_id.trim();
+        if model.is_empty() {
+            return Err("用法：/model <模型 id>".into());
+        }
+        if model.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("模型 id 不能包含空白或控制字符".into());
+        }
+        let text = format!("/model {model}");
+        self.submit_with_kind(&text, QueryKind::ModelSwitch(model.to_string()))
+            .await
+    }
+
+    pub async fn abort(&self) -> Result<Value, String> {
+        let sender = {
+            let mut inner = self.inner.lock().await;
+            if inner.state != RuntimeState::Busy {
+                return Ok(json!({ "cancelled": false }));
+            }
+            if let Some(query) = inner.active_query.as_mut() {
+                query.aborted = true;
+            }
+            inner.detail = "正在中止…".into();
+            inner.stdin_tx.clone()
+        };
+        let Some(sender) = sender else {
+            return Err("gaiacpp 尚未启动".into());
+        };
+        self.emit_state(&RuntimeState::Busy, "正在中止…");
+        let line = json!({ "gaia_control": "cancel" }).to_string() + "\n";
+        sender
+            .send(line)
+            .await
+            .map_err(|_| "gaiacpp stdin 已关闭".to_string())?;
+        Ok(json!({ "cancelled": true }))
+    }
+
+    pub async fn new_session(&self) -> Result<Value, String> {
+        let sender = {
+            let inner = self.inner.lock().await;
+            match inner.state {
+                RuntimeState::Ready => {}
+                RuntimeState::Busy => {
+                    return Err(
+                        "gaiacpp 正在运行，请先 /abort 或等待完成后再新建会话".into()
+                    )
+                }
+                RuntimeState::Starting => return Err("gaiacpp 正在启动，请稍候".into()),
+                _ => return Err("gaiacpp 尚未启动".into()),
+            }
+            inner.stdin_tx.clone().ok_or("gaiacpp 尚未启动")?
+        };
+        let line = json!({ "gaia_control": "clear_history" }).to_string() + "\n";
+        sender
+            .send(line)
+            .await
+            .map_err(|_| "gaiacpp stdin 已关闭".to_string())?;
+        Ok(json!({ "cleared": true }))
+    }
+
+    pub async fn decide(&self, confirm_id: &str, decision: &str) -> Result<Value, String> {
+        let decision = decision.trim();
+        if !matches!(decision, "allow" | "deny" | "always") {
+            return Err("无效的审批决定：只能是 allow、deny 或 always".into());
+        }
+        let confirm_id = confirm_id.trim();
+        if confirm_id.is_empty() {
+            return Err("缺少 confirm_id".into());
+        }
+        let sender = {
+            let mut inner = self.inner.lock().await;
+            if inner.pending_approvals.remove(confirm_id).is_none() {
+                return Err("审批已处理、已超时或不存在".into());
+            }
+            inner.stdin_tx.clone()
+        };
+        let Some(sender) = sender else {
+            self.emit_approval_resolved(confirm_id, "timeout", "process_exit");
+            return Err("gaiacpp 尚未启动或已退出".into());
+        };
+        let line = json!({
+            "gaia_control": "tool_decision",
+            "decision": decision,
+            "confirm_id": confirm_id,
+        })
+        .to_string()
+            + "\n";
+        if sender.send(line).await.is_err() {
+            self.emit_approval_resolved(confirm_id, "timeout", "process_exit");
+            return Err("gaiacpp stdin 已关闭".into());
+        }
+        self.emit_approval_resolved(confirm_id, decision, "user");
+        Ok(json!({ "ok": true, "confirm_id": confirm_id, "decision": decision }))
+    }
+}
+
+fn str_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn opt_str_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn classify_query(text: &str) -> QueryKind {
+    let trimmed = text.trim();
+    if trimmed == "/model" {
+        return QueryKind::ModelList;
+    }
+    if let Some(rest) = trimmed.strip_prefix("/model") {
+        if rest.starts_with(char::is_whitespace) {
+            let id = rest.trim();
+            if !id.is_empty() {
+                return QueryKind::ModelSwitch(id.to_string());
+            }
+            return QueryKind::ModelList;
+        }
+    }
+    QueryKind::Chat
+}
+
+fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("gaiacpp.baseUrl 不能为空，且必须以 /v1 结尾".into());
+    }
+    if !trimmed.ends_with("/v1") {
+        return Err(format!(
+            "gaiacpp.baseUrl 必须以 /v1 结尾（当前为 {raw}；例如 https://api.deepseek.com/v1），否则 gaiacpp 会请求 /api/v1 导致 404"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_args(
+    cfg: &GaiaCppConfig,
+    workspace: &Path,
+    env_name: &str,
+) -> Result<Vec<String>, String> {
+    let base_url = normalize_base_url(&cfg.base_url)?;
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        return Err("gaiacpp.model 不能为空".into());
+    }
+    if cfg.ctx_size == 0 {
+        return Err("gaiacpp.ctxSize 必须大于 0".into());
+    }
+    if cfg.max_tokens == 0 {
+        return Err("gaiacpp.maxTokens 必须大于 0".into());
+    }
+    let effort = cfg.effort.trim();
+    if effort.chars().any(char::is_whitespace) {
+        return Err("gaiacpp.effort 必须是单个词（例如 low / medium / high）".into());
+    }
+    let mut args = vec![
+        "--stdio".to_string(),
+        "--cwd".to_string(),
+        workspace.to_string_lossy().into_owned(),
+        "--base-url".to_string(),
+        base_url,
+        "-m".to_string(),
+        model.to_string(),
+        "--api-key-env".to_string(),
+        env_name.to_string(),
+        "--native-tools".to_string(),
+        "always".to_string(),
+        "--ctx-size".to_string(),
+        cfg.ctx_size.to_string(),
+        "--max-tokens".to_string(),
+        cfg.max_tokens.to_string(),
+    ];
+    if !effort.is_empty() {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
+    Ok(args)
+}
+
+fn version_matches(output: &str, expected: &str) -> bool {
+    let expected = expected.trim().trim_start_matches('v');
+    if expected.is_empty() {
+        return true;
+    }
+    output.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+'
+        });
+        let token = token.strip_prefix('v').unwrap_or(token);
+        token == expected
+    })
+}
+
+fn version_value(output: &str) -> String {
+    let first_line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    first_line
+        .split_whitespace()
+        .find_map(|token| {
+            let token = token.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '+'
+            });
+            let token = token.strip_prefix('v').unwrap_or(token);
+            if token.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && token.contains('.')
+            {
+                Some(token.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| first_line.to_string())
+}
+
+async fn probe_version(program: &str, prefix_args: &[String]) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(prefix_args)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "--version 超时".to_string())?
+        .map_err(|e| format!("--version 启动失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let text = if !stdout.is_empty() { stdout } else { stderr };
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if !out.status.success() && first.is_empty() {
+        return Err(format!("--version 退出码 {:?}", out.status.code()));
+    }
+    if first.is_empty() {
+        return Err("--version 无输出".into());
+    }
+    Ok(text)
+}
+
+pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<GaiaCppLocation, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !cfg.gaiacpp.binary.trim().is_empty() {
+        candidates.push(PathBuf::from(cfg.gaiacpp.binary.trim()));
+    }
+    if let Ok(path) = std::env::var("JIANPI_GAIACPP_BIN") {
+        if !path.trim().is_empty() {
+            candidates.push(PathBuf::from(path.trim()));
+        }
+    }
+    let expected_version = cfg.gaiacpp.managed_version.trim().to_string();
+    if !expected_version.is_empty() {
+        candidates.push(
+            root.join("runtime")
+                .join("gaiacpp")
+                .join(&expected_version)
+                .join("gaiacpp.exe"),
+        );
+    } else {
+        candidates.push(root.join("runtime").join("gaiacpp").join("gaiacpp.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["gaiacpp.exe", "gaiacpp.cmd", "gaiacpp.bat"] {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+
+    let mut last_error: Option<String> = None;
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (program, prefix_args, display) = if ext == "cmd" || ext == "bat" {
+            (
+                "cmd.exe".to_string(),
+                vec!["/C".to_string(), path.display().to_string()],
+                format!("{}（cmd）", path.display()),
+            )
+        } else {
+            (
+                path.display().to_string(),
+                Vec::new(),
+                path.display().to_string(),
+            )
+        };
+        let output = match probe_version(&program, &prefix_args).await {
+            Ok(v) => v,
+            Err(e) => {
+                last_error = Some(format!("{}：{e}", path.display()));
+                continue;
+            }
+        };
+        if !expected_version.is_empty() && !version_matches(&output, &expected_version) {
+            let actual = version_value(&output);
+            return Err(format!(
+                "gaiacpp 版本不匹配：期望 {expected_version}，实际 {actual}（{}）。请更新 gaiacpp.managedVersion 或指定匹配的二进制",
+                path.display()
+            ));
+        }
+        let version = version_value(&output);
+        return Ok(GaiaCppLocation {
+            program,
+            prefix_args,
+            display,
+            version: (!version.is_empty()).then_some(version),
+            expected_version,
+        });
+    }
+
+    let suffix = last_error
+        .map(|e| format!("（最后错误：{e}）"))
+        .unwrap_or_default();
+    Err(format!(
+        "未找到 gaiacpp。请安装 {expected_note} 并放到数据目录 runtime/gaiacpp/{ver}/gaiacpp.exe，或在 config.json 设置 gaiacpp.binary / 环境变量 JIANPI_GAIACPP_BIN{suffix}",
+        expected_note = if expected_version.is_empty() {
+            "gaiacpp".to_string()
+        } else {
+            format!("gaiacpp {expected_version}")
+        },
+        ver = if expected_version.is_empty() {
+            "<version>"
+        } else {
+            expected_version.as_str()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = base.join(format!("gaiacpp-test-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FAKE_SCRIPT: &str = r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+
+const dir = path.dirname(fileURLToPath(import.meta.url));
+const scenario = fs.readFileSync(path.join(dir, "scenario.txt"), "utf8").trim();
+const argv = process.argv.slice(2);
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+
+if (argv.includes("--version")) {
+  if (scenario === "bad_version") { console.log("gaiacpp 9.9.9"); process.exit(0); }
+  console.log("gaiacpp 0.28.0");
+  process.exit(0);
+}
+
+if (scenario === "no_ready") {
+  setInterval(() => {}, 1000);
+} else if (scenario === "startup_error") {
+  send({ type: "error", detail: "gaiacpp could not start: fake startup failure" });
+  process.exit(1);
+} else if (scenario === "stderr_exit") {
+  process.stderr.write("fake fatal reason\n");
+  process.exit(7);
+} else {
+  send({
+    type: "status",
+    message: "ready",
+    model_id: "deepseek-flash",
+    model_display: "DeepSeek Flash",
+    agent_version: "0.28.0",
+    skills: [],
+  });
+}
+
+let confirmSeq = 0;
+let pendingApproval = null;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { send({ type: "error", detail: "invalid json" }); return; }
+  if (msg.gaia_control === "clear_history") {
+    send({ type: "status", message: "history_cleared" });
+    return;
+  }
+  if (msg.gaia_control === "cancel") {
+    if (scenario === "cancel") {
+      send({ type: "final", answer: "", usage: { steps: 1 } });
+    }
+    return;
+  }
+  if (msg.gaia_control === "tool_decision") {
+    if (scenario === "approval" || scenario === "approval_timeout") {
+      pendingApproval = null;
+      if (msg.decision === "timeout") {
+        send({ type: "final", answer: "denied-by-timeout", usage: { steps: 1 } });
+      } else {
+        send({ type: "token", delta: `decision:${msg.decision};` });
+        send({ type: "final", answer: "", usage: { steps: 1 } });
+      }
+    }
+    return;
+  }
+  const query = typeof msg.gaia_query === "string" ? msg.gaia_query : line;
+  if (scenario === "exit_on_query") {
+    process.stderr.write("boom from fake\n");
+    process.exit(9);
+  } else if (scenario === "stderr_exit") {
+    // unreachable: exited before reading stdin
+  } else if (scenario === "overflow") {
+    process.stdout.write("x".repeat(4096) + "\n");
+    setTimeout(() => {}, 10000);
+  } else if (scenario === "error_turn") {
+    send({ type: "error", detail: "model request failed: fake 500" });
+  } else if (scenario === "approval" || scenario === "approval_timeout") {
+    confirmSeq += 1;
+    const confirm_id = `confirm-${confirmSeq}`;
+    pendingApproval = confirm_id;
+    send({
+      type: "needs_confirmation",
+      action: "file_write",
+      summary: "write hello.txt",
+      confirm_id,
+      risk: "write",
+      always_scope: "session",
+    });
+  } else if (scenario === "cancel") {
+    send({ type: "tool_call", tool: "bash_execute", args: { command: "ping -n 30 127.0.0.1" } });
+  } else if (query.trim().startsWith("/model")) {
+    if (query.trim() === "/model") {
+      send({ type: "final", answer: "- deepseek-flash\n- deepseek-chat", usage: { steps: 0 } });
+    } else {
+      const id = query.trim().slice("/model".length).trim();
+      if (id === "bad-model") {
+        send({ type: "error", detail: "unknown model" });
+      } else {
+        send({ type: "status", message: "model switched", model_id: id });
+        send({ type: "final", answer: "", usage: { steps: 0 } });
+      }
+    }
+  } else {
+    send({ type: "token", delta: "OK" });
+    send({ type: "tool_call", tool: "file_read", args: { path: "a.txt" } });
+    send({ type: "tool_result", tool: "file_read", data: "GAIACPP_OK_123", preview: "GAIACPP_OK_123" });
+    send({ type: "token", delta: " done" });
+    send({ type: "final", answer: "OK done", usage: { steps: 2 } });
+  }
+});
+rl.on("close", () => {
+  if (scenario === "hang_on_close") {
+    setTimeout(() => {}, 10000);
+  } else {
+    process.exit(0);
+  }
+});
+"#;
+
+    fn write_fake(tag: &str, scenario: &str) -> (Cleanup, PathBuf) {
+        let dir = temp_dir(tag);
+        let cleanup = Cleanup(dir.clone());
+        fs::write(dir.join("fake-gaiacpp.mjs"), FAKE_SCRIPT).expect("write fake script");
+        fs::write(dir.join("scenario.txt"), scenario).expect("write scenario");
+        let cmd_path = dir.join("fake-gaiacpp.cmd");
+        fs::write(
+            &cmd_path,
+            "@echo off\r\nnode \"%~dp0fake-gaiacpp.mjs\" %*\r\n",
+        )
+        .expect("write cmd wrapper");
+        (cleanup, cmd_path)
+    }
+
+    fn test_config(dir: &Path, cmd_path: &Path) -> Arc<RwLock<AppConfig>> {
+        let mut cfg = AppConfig::default();
+        cfg.core = "gaiacpp".into();
+        cfg.gaiacpp.binary = cmd_path.display().to_string();
+        cfg.gaiacpp.managed_version = "0.28.0".into();
+        cfg.gaiacpp.workspace = dir.join("work").display().to_string();
+        Arc::new(RwLock::new(cfg))
+    }
+
+    fn small_limits() -> Limits {
+        Limits {
+            startup_timeout: Duration::from_secs(3),
+            approval_timeout: Duration::from_secs(3),
+            stop_grace: Duration::from_millis(300),
+            max_line_bytes: 1024,
+        }
+    }
+
+    async fn wait_event(
+        rx: &mut UnboundedReceiver<(String, Value)>,
+        timeout: Duration,
+        mut pred: impl FnMut(&str, &Value) -> bool,
+    ) -> (String, Value) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                panic!("timed out waiting for gaiacpp event");
+            }
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some((channel, value))) => {
+                    if pred(&channel, &value) {
+                        return (channel, value);
+                    }
+                }
+                Ok(None) => panic!("event channel closed"),
+                Err(_) => panic!("timed out waiting for gaiacpp event"),
+            }
+        }
+    }
+
+    async fn wait_state(
+        rx: &mut UnboundedReceiver<(String, Value)>,
+        timeout: Duration,
+        state: &str,
+    ) -> Value {
+        let (_, value) = wait_event(rx, timeout, |channel, value| {
+            channel == AGENT_STATE_EVENT && value.get("state").and_then(Value::as_str) == Some(state)
+        })
+        .await;
+        value
+    }
+
+    #[test]
+    fn build_args_matches_protocol_and_requires_v1_base_url() {
+        let mut cfg = GaiaCppConfig::default();
+        cfg.effort = "high".into();
+        let args = build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").unwrap();
+        assert_eq!(args[0], "--stdio");
+        assert!(args.windows(2).any(|w| w == ["--cwd", "C:\\work"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--base-url", "https://api.deepseek.com/v1"]));
+        assert!(args.windows(2).any(|w| w == ["-m", "deepseek-flash"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--api-key-env", "DEEPSEEK_API_KEY"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--native-tools", "always"]));
+        assert!(args.windows(2).any(|w| w == ["--ctx-size", "131072"]));
+        assert!(args.windows(2).any(|w| w == ["--max-tokens", "8192"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(!args.iter().any(|a| a.contains("yolo")
+            || a.contains("full-access")
+            || a.contains("dangerously")));
+
+        cfg.base_url = "https://api.deepseek.com".into();
+        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY")
+            .unwrap_err()
+            .contains("/v1"));
+        cfg.base_url = "https://api.deepseek.com/v1/".into();
+        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").is_ok());
+        cfg.effort = "two words".into();
+        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").is_err());
+    }
+
+    #[test]
+    fn query_classification_and_version_matching() {
+        assert!(matches!(classify_query("/model"), QueryKind::ModelList));
+        assert!(matches!(classify_query("/model  "), QueryKind::ModelList));
+        assert!(matches!(
+            classify_query("/model deepseek-chat"),
+            QueryKind::ModelSwitch(id) if id == "deepseek-chat"
+        ));
+        assert!(matches!(classify_query("/models"), QueryKind::Chat));
+        assert!(version_matches("gaiacpp 0.28.0\n", "0.28.0"));
+        assert!(version_matches("v0.28.0", "0.28.0"));
+        assert!(!version_matches("gaiacpp 0.28.01", "0.28.0"));
+        assert_eq!(version_value("gaiacpp 0.28.0"), "0.28.0");
+    }
+
+    #[tokio::test]
+    async fn fake_process_streams_tools_models_and_clear_history() {
+        let (cleanup, cmd_path) = write_fake("protocol", "normal");
+        let root = cleanup.0.clone();
+        let cfg = test_config(&root, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            root,
+            cfg.clone(),
+            Limits {
+                startup_timeout: Duration::from_secs(5),
+                approval_timeout: Duration::from_secs(3),
+                stop_grace: Duration::from_millis(300),
+                max_line_bytes: 64 * 1024,
+            },
+            Some("test-key".into()),
+        );
+        let started = rt.start().await.expect("fake gaiacpp should start");
+        assert_eq!(started["state"], "ready");
+        let snap = rt.snapshot().await;
+        assert_eq!(snap["state"], "ready");
+        assert_eq!(snap["location"]["version"], "0.28.0");
+        // 初始 status 也必须送到前端（模型信息等）。
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "status" && v["model_id"] == "deepseek-flash"
+        })
+        .await;
+
+        rt.submit("hello", None).await.expect("submit");
+        let mut saw_token = false;
+        let mut saw_call = false;
+        let mut saw_result = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("did not see all protocol events");
+            }
+            let (_, value) = wait_event(&mut rx, Duration::from_secs(2), |c, _| {
+                c == GAIACPP_EVENT || c == AGENT_STATE_EVENT
+            })
+            .await;
+            match value.get("type").and_then(Value::as_str) {
+                Some("token") => saw_token = true,
+                Some("tool_call") => saw_call = true,
+                Some("tool_result") => {
+                    saw_result = value["data"] == "GAIACPP_OK_123";
+                }
+                Some("final") => break,
+                _ => {}
+            }
+        }
+        assert!(saw_token && saw_call && saw_result);
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+
+        // 串行 query：运行中再次 submit 必须被拒绝，而不是并发写 stdin。
+        rt.submit("first", None).await.expect("first");
+        let err = rt.submit("second", None).await.unwrap_err();
+        assert!(err.contains("正在运行"));
+        // 等第一轮 final 收尾。
+        wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "final"
+        })
+        .await;
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+
+        // 模型切换：成功后写回独立字段 gaiacpp.model，不碰 Pi 的 agent 字段。
+        {
+            let mut c = cfg.write().await;
+            c.agent.default_model = "pi-model".into();
+            c.agent.session_id = "pi-session".into();
+            c.gaiacpp.model = "deepseek-flash".into();
+        }
+        rt.set_model("deepseek-chat").await.expect("model switch");
+        wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "model_changed" && v["model"] == "deepseek-chat"
+        })
+        .await;
+        {
+            let c = cfg.read().await;
+            assert_eq!(c.gaiacpp.model, "deepseek-chat");
+            assert_eq!(c.agent.default_model, "pi-model");
+            assert_eq!(c.agent.session_id, "pi-session");
+        }
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+
+        // 失败的模型切换不能覆盖已保存的模型。
+        rt.set_model("bad-model").await.expect("send bad model");
+        wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "error"
+        })
+        .await;
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        assert_eq!(cfg.read().await.gaiacpp.model, "deepseek-chat");
+
+        rt.new_session().await.expect("clear_history");
+        wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "status" && v["message"] == "history_cleared"
+        })
+        .await;
+
+        rt.stop().await.expect("stop");
+        assert_eq!(rt.snapshot().await["state"], "stopped");
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn fake_process_approval_allow_deny_always_and_timeout() {
+        let (cleanup, cmd_path) = write_fake("approval", "approval");
+        let root = cleanup.0.clone();
+        let cfg = test_config(&root, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            root,
+            cfg,
+            Limits {
+                startup_timeout: Duration::from_secs(5),
+                approval_timeout: Duration::from_millis(600),
+                stop_grace: Duration::from_millis(300),
+                max_line_bytes: 64 * 1024,
+            },
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "status"
+        })
+        .await;
+
+        // allow：事件卡片 + 回执 + approval_resolved。
+        rt.submit("write hello", None).await.expect("submit");
+        let (_, confirm) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "needs_confirmation"
+        })
+        .await;
+        let confirm_id = confirm["confirm_id"].as_str().unwrap().to_string();
+        assert_eq!(confirm["action"], "file_write");
+        let pending = rt.snapshot().await;
+        assert_eq!(pending["pendingApprovals"].as_array().unwrap().len(), 1);
+        assert!(rt.decide(&confirm_id, "maybe").await.is_err());
+        let decided = rt.decide(&confirm_id, "allow").await.expect("allow");
+        assert_eq!(decided["decision"], "allow");
+        assert!(rt.decide(&confirm_id, "deny").await.is_err());
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT
+                && v["type"] == "approval_resolved"
+                && v["confirm_id"] == confirm_id.as_str()
+                && v["decision"] == "allow"
+        })
+        .await;
+        let mut tokens = String::new();
+        loop {
+            let (_, value) = wait_event(&mut rx, Duration::from_secs(2), |c, _| {
+                c == GAIACPP_EVENT || c == AGENT_STATE_EVENT
+            })
+            .await;
+            if value.get("type").and_then(Value::as_str) == Some("token") {
+                tokens.push_str(value["delta"].as_str().unwrap_or(""));
+            }
+            if value.get("type").and_then(Value::as_str) == Some("final") {
+                break;
+            }
+        }
+        assert!(tokens.contains("decision:allow"));
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+
+        // deny / always 走同样的回执。
+        for decision in ["deny", "always"] {
+            rt.submit("again", None).await.expect("submit");
+            let (_, confirm) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+                c == GAIACPP_EVENT && v["type"] == "needs_confirmation"
+            })
+            .await;
+            let id = confirm["confirm_id"].as_str().unwrap().to_string();
+            rt.decide(&id, decision).await.expect("decide");
+            wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+                c == GAIACPP_EVENT && v["type"] == "final"
+            })
+            .await;
+            wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        }
+
+        // 不回答：宿主在自身超时后发送 timeout（拒绝），并清理待审批状态。
+        rt.submit("timeout me", None).await.expect("submit");
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "needs_confirmation"
+        })
+        .await;
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT
+                && v["type"] == "approval_resolved"
+                && v["decision"] == "timeout"
+                && v["reason"] == "timeout"
+        })
+        .await;
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "final" && v["answer"] == "denied-by-timeout"
+        })
+        .await;
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        assert_eq!(
+            rt.snapshot().await["pendingApprovals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        rt.stop().await.expect("stop");
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn fake_process_cancel_and_error_turn_return_to_idle() {
+        let (cleanup, cmd_path) = write_fake("cancel", "cancel");
+        let root = cleanup.0.clone();
+        let cfg = test_config(&root, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            root.clone(),
+            cfg,
+            Limits {
+                startup_timeout: Duration::from_secs(5),
+                approval_timeout: Duration::from_secs(3),
+                stop_grace: Duration::from_millis(300),
+                max_line_bytes: 64 * 1024,
+            },
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        rt.submit("ping", None).await.expect("submit");
+        wait_state(&mut rx, Duration::from_secs(2), "busy").await;
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "tool_call" && v["tool"] == "bash_execute"
+        })
+        .await;
+        let aborted = rt.abort().await.expect("abort");
+        assert_eq!(aborted["cancelled"], true);
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "final" && v["answer"] == ""
+        })
+        .await;
+        let state = wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        assert_eq!(state["detail"], "已中止");
+        assert_eq!(rt.snapshot().await["state"], "ready");
+        // 空闲时 abort 不应写入协议。
+        assert_eq!(rt.abort().await.unwrap()["cancelled"], false);
+        rt.stop().await.expect("stop");
+        drop(cleanup);
+
+        let (cleanup, cmd_path) = write_fake("error-turn", "error_turn");
+        let root = cleanup.0.clone();
+        let cfg = test_config(&root, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            root,
+            cfg,
+            small_limits(),
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        rt.submit("fail", None).await.expect("submit");
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "error" && v["detail"] == "model request failed: fake 500"
+        })
+        .await;
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        assert_eq!(rt.snapshot().await["state"], "ready");
+        rt.stop().await.expect("stop");
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn fake_process_startup_failures_timeout_exit_and_overlong_line() {
+        // 启动前就报错退出：start 返回 detail，状态 Failed。
+        let (cleanup, cmd_path) = write_fake("startup-error", "startup_error");
+        let cfg = test_config(&cleanup.0, &cmd_path);
+        let (rt, _rx) = GaiaCppRuntime::new_for_test(
+            cleanup.0.clone(),
+            cfg,
+            small_limits(),
+            Some("test-key".into()),
+        );
+        let err = rt.start().await.unwrap_err();
+        assert!(err.contains("fake startup failure"));
+        let snap = rt.snapshot().await;
+        assert_eq!(snap["state"], "failed");
+        assert!(snap["detail"].as_str().unwrap().contains("启动失败"));
+        drop(cleanup);
+
+        // 启动后一直不发 status：启动超时，状态 Failed。
+        let (cleanup, cmd_path) = write_fake("no-ready", "no_ready");
+        let cfg = test_config(&cleanup.0, &cmd_path);
+        let (rt, _rx) = GaiaCppRuntime::new_for_test(
+            cleanup.0.clone(),
+            cfg,
+            Limits {
+                startup_timeout: Duration::from_millis(200),
+                approval_timeout: Duration::from_secs(3),
+                stop_grace: Duration::from_millis(200),
+                max_line_bytes: 1024,
+            },
+            Some("test-key".into()),
+        );
+        let err = rt.start().await.unwrap_err();
+        assert!(err.contains("启动超时"));
+        assert_eq!(rt.snapshot().await["state"], "failed");
+        drop(cleanup);
+
+        // 就绪后异常退出：Failed + 退出码/stderr 原因。
+        let (cleanup, cmd_path) = write_fake("exit-on-query", "exit_on_query");
+        let cfg = test_config(&cleanup.0, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            cleanup.0.clone(),
+            cfg,
+            small_limits(),
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        rt.submit("trigger exit", None).await.expect("submit");
+        let (_, state) = wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == AGENT_STATE_EVENT && v["state"] == "failed"
+        })
+        .await;
+        let detail = state["detail"].as_str().unwrap();
+        assert!(detail.contains("退出码 9"), "detail was {detail}");
+        assert!(detail.contains("boom from fake"), "detail was {detail}");
+        assert_eq!(rt.snapshot().await["state"], "failed");
+        drop(cleanup);
+
+        // 超长单行：kill 子进程并进入 Failed。
+        let (cleanup, cmd_path) = write_fake("overflow", "overflow");
+        let cfg = test_config(&cleanup.0, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            cleanup.0.clone(),
+            cfg,
+            small_limits(),
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        rt.submit("overflow", None).await.expect("submit");
+        let (_, state) = wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == AGENT_STATE_EVENT && v["state"] == "failed"
+        })
+        .await;
+        let detail = state["detail"].as_str().unwrap();
+        assert!(detail.contains("单行超过"), "detail was {detail}");
+        drop(cleanup);
+
+        // 版本校验：配置期望 0.28.0，实际 9.9.9 时拒绝启动。
+        let (cleanup, cmd_path) = write_fake("bad-version", "bad_version");
+        let cfg = test_config(&cleanup.0, &cmd_path);
+        let (rt, _rx) = GaiaCppRuntime::new_for_test(
+            cleanup.0.clone(),
+            cfg,
+            small_limits(),
+            Some("test-key".into()),
+        );
+        let err = rt.start().await.unwrap_err();
+        assert!(err.contains("版本不匹配"), "err was {err}");
+        assert!(err.contains("9.9.9"), "err was {err}");
+        drop(cleanup);
+    }
+
+    /// 真实 gaiacpp 冒烟测试默认不跑；设置 JIANPI_GAIACPP_REAL_SMOKE=1 才执行。
+    /// 需要可用的 gaiacpp v0.28.0 二进制（JIANPI_GAIACPP_BIN 或数据目录 runtime/gaiacpp/0.28.0）
+    /// 以及 DeepSeek Key（Windows 凭据 provider/deepseek 或环境变量 DEEPSEEK_API_KEY）。
+    #[tokio::test]
+    async fn real_gaiacpp_smoke_is_env_gated() {
+        if std::env::var("JIANPI_GAIACPP_REAL_SMOKE").as_deref() != Ok("1") {
+            return;
+        }
+        let root = std::env::var("JIANPI_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join("gaiacpp-real-smoke")
+            });
+        fs::create_dir_all(&root).expect("create smoke root");
+        let mut cfg = AppConfig::default();
+        cfg.core = "gaiacpp".into();
+        if let Ok(bin) = std::env::var("JIANPI_GAIACPP_BIN") {
+            if !bin.trim().is_empty() {
+                cfg.gaiacpp.binary = bin.trim().to_string();
+            }
+        }
+        if let Ok(url) = std::env::var("JIANPI_GAIACPP_SMOKE_BASE_URL") {
+            if !url.trim().is_empty() {
+                cfg.gaiacpp.base_url = url.trim().to_string();
+            }
+        }
+        if let Ok(model) = std::env::var("JIANPI_GAIACPP_SMOKE_MODEL") {
+            if !model.trim().is_empty() {
+                cfg.gaiacpp.model = model.trim().to_string();
+            }
+        }
+        let cfg = Arc::new(RwLock::new(cfg));
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(root, cfg, Limits::default(), None);
+        rt.start().await.expect("real gaiacpp should start with configured key");
+        wait_state(&mut rx, Duration::from_secs(5), "ready").await;
+        rt.submit("只回复：OK", None).await.expect("submit smoke query");
+        let mut answer = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "real gaiacpp smoke timed out; answer={answer}");
+            let (_, value) = wait_event(&mut rx, left, |c, v| {
+                c == GAIACPP_EVENT
+                    && matches!(
+                        v.get("type").and_then(Value::as_str),
+                        Some("token" | "final" | "error")
+                    )
+            })
+            .await;
+            match value.get("type").and_then(Value::as_str) {
+                Some("token") => answer.push_str(value["delta"].as_str().unwrap_or("")),
+                Some("final") => {
+                    let final_answer = value["answer"].as_str().unwrap_or("");
+                    if answer.trim().is_empty() {
+                        answer = final_answer.to_string();
+                    }
+                    break;
+                }
+                Some("error") => panic!(
+                    "real gaiacpp returned error: {}",
+                    value["detail"].as_str().unwrap_or("")
+                ),
+                _ => {}
+            }
+        }
+        assert!(
+            answer.to_uppercase().contains("OK"),
+            "unexpected real gaiacpp answer: {answer:?}"
+        );
+        rt.stop().await.expect("stop real gaiacpp");
+    }
+}

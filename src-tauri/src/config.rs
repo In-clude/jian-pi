@@ -23,6 +23,55 @@ impl Default for PiConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct GaiaCppConfig {
+    pub binary: String,
+    pub managed_version: String,
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    /// gaiacpp 的 workspace 与 Pi 的 `agent.workspace` 独立，避免两个内核互相覆盖。
+    pub workspace: String,
+    pub ctx_size: u32,
+    pub max_tokens: u32,
+    /// 为空时不传 `--effort`；非空时只在启动参数里应用（修改后需重启内核）。
+    pub effort: String,
+}
+
+impl Default for GaiaCppConfig {
+    fn default() -> Self {
+        Self {
+            binary: String::new(),
+            managed_version: "0.28.0".into(),
+            provider: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            workspace: String::new(),
+            ctx_size: 131072,
+            max_tokens: 8192,
+            effort: String::new(),
+        }
+    }
+}
+
+impl GaiaCppConfig {
+    /// 返回 (`--api-key-env` 使用的环境变量名, Windows 凭据管理器里的 secret 名)。
+    pub fn key_env(&self) -> Result<(&'static str, &'static str), String> {
+        match self.provider.trim().to_ascii_lowercase().as_str() {
+            "deepseek" => Ok(("DEEPSEEK_API_KEY", "provider/deepseek")),
+            "openai" => Ok(("OPENAI_API_KEY", "provider/openai")),
+            "anthropic" => Ok(("ANTHROPIC_API_KEY", "provider/anthropic")),
+            "openrouter" => Ok(("OPENROUTER_API_KEY", "provider/openrouter")),
+            "gemini" => Ok(("GEMINI_API_KEY", "provider/gemini")),
+            "opencode" | "opencode-go" => Ok(("OPENCODE_API_KEY", "provider/opencode")),
+            other => Err(format!(
+                "不支持的 gaiacpp provider：{other}（可用：deepseek、openai、anthropic、openrouter、gemini、opencode、opencode-go）"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AgentConfig {
     pub workspace: String,
     pub session_id: String,
@@ -83,7 +132,10 @@ impl Default for SystemConfig {
 #[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
     pub version: u32,
+    /// "pi"（默认）或 "gaiacpp"；切换后必须重启进程，不能在同一会话混用。
+    pub core: String,
     pub pi: PiConfig,
+    pub gaiacpp: GaiaCppConfig,
     pub agent: AgentConfig,
     pub ui: UiConfig,
     pub system: SystemConfig,
@@ -93,7 +145,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             version: 1,
+            core: "pi".into(),
             pi: PiConfig::default(),
+            gaiacpp: GaiaCppConfig::default(),
             agent: AgentConfig::default(),
             ui: UiConfig::default(),
             system: SystemConfig::default(),
@@ -148,7 +202,7 @@ pub fn is_writable(dir: &Path) -> bool {
 }
 
 pub fn ensure_dirs(root: &Path) -> std::io::Result<()> {
-    for sub in ["agent", "sessions", "workspace", "logs"] {
+    for sub in ["agent", "sessions", "workspace", "logs", "gaiacpp"] {
         fs::create_dir_all(root.join(sub))?;
     }
     Ok(())
@@ -161,10 +215,22 @@ pub fn config_path(root: &Path) -> PathBuf {
 pub fn load(root: &Path) -> AppConfig {
     let path = config_path(root);
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<AppConfig>(&text).unwrap_or_else(|e| {
-            tracing::warn!("failed to parse config: {e}");
-            AppConfig::default()
-        }),
+        Ok(text) => {
+            let mut cfg = serde_json::from_str::<AppConfig>(&text).unwrap_or_else(|e| {
+                tracing::warn!("failed to parse config: {e}");
+                AppConfig::default()
+            });
+            if cfg.core.trim() != "pi" && cfg.core.trim() != "gaiacpp" {
+                tracing::warn!(
+                    "unknown core {:?} in config; falling back to pi",
+                    cfg.core
+                );
+                cfg.core = "pi".into();
+            } else {
+                cfg.core = cfg.core.trim().to_string();
+            }
+            cfg
+        }
         Err(_) => AppConfig::default(),
     }
 }
@@ -190,11 +256,35 @@ pub fn save(root: &Path, cfg: &AppConfig) -> Result<(), String> {
 }
 
 impl AppConfig {
+    pub fn is_gaiacpp(&self) -> bool {
+        self.core.trim() == "gaiacpp"
+    }
+
+    pub fn normalize_core(&mut self) -> Result<(), String> {
+        let core = self.core.trim();
+        if core != "pi" && core != "gaiacpp" {
+            return Err(format!(
+                "未知内核 core={:?}，只能是 \"pi\" 或 \"gaiacpp\"",
+                self.core
+            ));
+        }
+        self.core = core.to_string();
+        Ok(())
+    }
+
     pub fn resolve_workspace(&self, root: &Path) -> PathBuf {
         if self.agent.workspace.trim().is_empty() {
             root.join("workspace")
         } else {
             PathBuf::from(&self.agent.workspace)
+        }
+    }
+
+    pub fn resolve_gaiacpp_workspace(&self, root: &Path) -> PathBuf {
+        if self.gaiacpp.workspace.trim().is_empty() {
+            root.join("workspace")
+        } else {
+            PathBuf::from(&self.gaiacpp.workspace)
         }
     }
 
@@ -217,6 +307,39 @@ mod tests {
 
         let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
         assert!(!cfg.system.autostart);
+    }
+
+    #[test]
+    fn core_defaults_to_pi_and_gaiacpp_fields_are_independent() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"core":"gaiacpp","agent":{"sessionId":"pi-session","workspace":"pi-work","defaultModel":"pi-model"},"gaiacpp":{"model":"deepseek-chat","workspace":"gaia-work"}}"#,
+        )
+        .expect("config should parse");
+        assert!(cfg.is_gaiacpp());
+        assert_eq!(cfg.agent.session_id, "pi-session");
+        assert_eq!(cfg.agent.default_model, "pi-model");
+        assert_eq!(cfg.gaiacpp.model, "deepseek-chat");
+        assert_eq!(cfg.gaiacpp.managed_version, "0.28.0");
+        assert_eq!(cfg.gaiacpp.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(cfg.resolve_workspace(Path::new("root")), PathBuf::from("pi-work"));
+        assert_eq!(
+            cfg.resolve_gaiacpp_workspace(Path::new("root")),
+            PathBuf::from("gaia-work")
+        );
+
+        let mut bad = AppConfig::default();
+        bad.core = "unknown".into();
+        assert!(bad.normalize_core().is_err());
+    }
+
+    #[test]
+    fn gaiacpp_key_env_maps_opencode_go_to_shared_secret() {
+        let mut cfg = GaiaCppConfig::default();
+        assert_eq!(cfg.key_env().unwrap(), ("DEEPSEEK_API_KEY", "provider/deepseek"));
+        cfg.provider = "opencode-go".into();
+        assert_eq!(cfg.key_env().unwrap(), ("OPENCODE_API_KEY", "provider/opencode"));
+        cfg.provider = "unknown".into();
+        assert!(cfg.key_env().is_err());
     }
 
     #[test]

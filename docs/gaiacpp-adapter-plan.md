@@ -1,0 +1,133 @@
+# Phase 1.5：gaiacpp 可选内核适配
+
+状态：**协议验证尖刺已通过（2026-12-17）；宿主 / 协议 / 审批 / 命令适配已实现（2026-12-17），假子进程测试与真实 gaiacpp v0.28.0 二进制 + 本地 OpenAI 兼容 mock 冒烟通过；真实 DeepSeek 端到端验收因当前环境未配置 DeepSeek Key 尚未复跑。Pi 仍是默认内核。**
+
+目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
+`gaiacpp` 作为可选内核，验证它能否替代 Pi 的 RPC 内核。本阶段结束后 Pi 仍是默认内核；
+验收通过前不删除 Pi 路径，也不把 gaiacpp 能力写进 README 的“已完成”。
+
+## 基线与依据
+
+- 上游：`amd/gaia`，MIT。`gaiacpp` 是 GAIA 的 C++ 原生 agent，不是只提供 loop 的库。
+- 固定基线：`v0.28.0`（2026-12-10）的 `gaiacpp-windows-x64.exe`；升级版本前重新核对线协议。
+- 文档：[gaiacpp 说明](https://github.com/amd/gaia/blob/main/docs/cpp/gaia-agent.mdx)、
+  [wire protocols](https://github.com/amd/gaia/blob/main/docs/spec/gaiacpp-wire-protocol.mdx)
+  （下文指 `--stdio` 一节）。
+- 选它的原因：单个原生二进制（官方数据 Windows 约 11 MB）、不需要 Node/Python 运行时；
+  自带 agent loop、工具、审批、MCP、skills、上下文压缩；MIT 允许以后按需嵌入或修改。
+- 已知限制：`--stdio` 没有 steer/follow-up/`get_messages`，重启只靠 Pi 式的历史恢复不成立；
+  运行时切换思考等级也没有对应控制。GAIA daemon 的 HTTP+SSE sidecar 有 follow-up，但接入面更大，
+  本阶段只做 `--stdio`，sidecar 作为后续备选，不默默启用。
+
+## 实测记录（2026-12-17）
+
+环境：Windows x64，官方 `v0.28.0` Windows 二进制（`gaiacpp 0.28.0`）。
+下载的 zip 与解压后的 exe 都匹配上游 `gaiacpp-SHA256SUMS.txt`：
+zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境变量
+`DEEPSEEK_API_KEY` 注入，没有写入命令行、配置或日志。测试模型为 `deepseek-flash`。
+
+使用的启动参数：`--stdio --cwd <work> --base-url https://api.deepseek.com/v1
+-m deepseek-flash --api-key-env DEEPSEEK_API_KEY --native-tools always
+--ctx-size 131072 --max-tokens 8192`，并设 `GAIA_RESEND_REASONING=1`、
+`GAIA_REASONING_BUDGET=32768`、独立的 `GAIA_HOME`。结果：
+
+- `-p "只回复：OK" --output-format json`：exit 0，`status=success`，1 步，约 4.2 秒。
+- `--stdio` 普通对话：收到 `status`、`token`、`final`，`final.answer="OK"`，约 1.8 秒。
+- 读文件：`tool_call: file_read` → `tool_result` → `final`，2 步，回答 `GAIACPP_OK_123`。
+- 审批允许：`needs_confirmation: file_write` → 发 `tool_decision: allow` → 文件生成且内容正确（约 3.7 秒）。
+- 审批拒绝：发 `tool_decision: deny` → `final` 说明用户拒绝，目标文件不存在（约 4.2 秒）。
+- 取消：`bash_execute` 的 `ping -n 30 127.0.0.1` 在 `tool_call` 后 1.5 秒发 `cancel`，
+  约 3.6 秒收到 `final`（answer 为空），没有等满 30 秒。
+- 负例：`--base-url https://api.deepseek.com`（不带 `/v1`）会请求
+  `https://api.deepseek.com/api/v1/chat/completions` 并 HTTP 404；所以必须带 `/v1`。
+- 对照：不设 `GAIA_RESEND_REASONING` 时，一次 `file_write` 工具往返仍成功；
+  但 DeepSeek 文档要求带 tools 时回传历史 `reasoning_content`，长程多轮仍保留该项。
+
+未覆盖：`deepseek-v4-pro`、`always` 审批、`clear_history`、`/model` 切换、长上下文压缩、
+429/网络重试和 sidecar。stdout 全程只有 JSONL 协议事件；`--stdio` 单独测试时未设
+`GAIA_STREAMING` 也能收到 `token` 事件。
+
+## 实现记录（2026-12-17）
+
+- Rust 独立模块 `src-tauri/src/gaiacpp.rs`：启动参数、`GAIA_HOME` 独立目录、密钥仅环境注入、8 MB 有界 JSONL 行读取、`status` 就绪握手、query 串行、并发 `cancel`、`needs_confirmation` 待审批表与 5 分钟宿主超时（发送 `timeout` 拒绝）、`final`/`error`/退出清理、超长行与异常退出落 Failed；`runtime.rs` 保留 Pi 实现并按 `core` 门面分发；`core` 可以在 Pi 模式下用 `/set core gaiacpp` 后 `/reload` 切换，gaiacpp 模式不开放 `/set`，切回 Pi 修改 `config.json` 后重启。
+- 前端 `src/agent.ts` / `src/components/Transcript.tsx`：gaiacpp 事件映射、按工具名归并 `tool_call`/`tool_result`、审批卡片（允许一次 / 拒绝 / 本次会话始终允许，无 `always_scope` 时禁用始终允许）、`approval_resolved` 状态、`answer_check` 撤回重写、错误/退出收尾；gaiacpp 显示历史存 `localStorage`（`jianpi.gaiacpp.history.v1`），不调用 `get_messages`；gaiacpp 模式命令门控，其余命令显示“gaiacpp 内核不支持”。
+- 配置：顶层 `core: "pi" | "gaiacpp"`（默认 `pi`），独立 `gaiacpp` 段（`binary`、`managedVersion`、`provider`、`model`、`baseUrl`、`workspace`、`ctxSize`、`maxTokens`、`effort`），不覆盖 Pi 的 `agent.sessionId` 等字段。二进制查找顺序：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；启动前 `--version` 校验。
+- 测试：前端 25 个单元测试（新增 9 个 gaiacpp 事件/工具归并/审批/命令门控）；Rust 13 个测试（新增配置、启动参数、版本校验、以及假子进程覆盖流式/模型切换/`clear_history`/审批 allow|deny|always|timeout/取消/错误轮次/启动失败/启动超时/异常退出/超长行）；真实二进制冒烟由 `JIANPI_GAIACPP_REAL_SMOKE=1` 开启，已用官方 `gaiacpp-windows-x64.exe`（SHA-256 `5ba83ded…8d3f2`，14,466,048 字节）对 `JIANPI_GAIACPP_SMOKE_BASE_URL` 指向的本地 OpenAI 兼容 mock 验证 `GET /v1/models` + `POST /v1/chat/completions` 流式回答 `OK`，并确认写入的是 `<JIANPI_HOME>/gaiacpp/home`；真实 DeepSeek 多轮、真实文件写入审批拒绝/允许、429/网络重试仍未复跑。
+- 开发模式实测：`npm run tauri dev` 默认 Pi 模式下窗口打开、状态“就绪 / Pi 核心已就绪”；切到 gaiacpp 模式后窗口显示“就绪 / gaiacpp 核心已就绪”，普通消息可流式显示；用真实 gaiacpp v0.28.0 + 本地 mock 模型触发 `file_write` 审批卡片：点“允许一次”后 `allowed.txt` 落盘且卡片变“已允许一次”，点“拒绝”后目标文件未创建且卡片显示“已拒绝”；审批期间 gaiacpp 进程工作集约 13.8 MB。该 UI 实测用的是本地 mock 模型，不是 DeepSeek。
+- 分发决策：本阶段不把 gaiacpp 打进安装包，不自动下载；用户自行提供二进制（配置路径 / 数据目录托管路径 / PATH）。需要先用真实 DeepSeek 完成审批与长程验收，再决定是否把默认内核切到 gaiacpp。
+
+## 工作项
+
+### 1. 验证尖刺（已完成，2026-12-17）
+
+- 用 `v0.28.0` 的 Windows 二进制手动跑 `gaiacpp --stdio`，确认：
+  - 通过 `--base-url` + `--api-key-env` 接 DeepSeek（OpenAI 兼容 `/chat/completions`）可用；
+    官方只点名 Lemonade/Fireworks，DeepSeek 属于待验证项。先试 `--native-tools always`，
+    不行再试 `never`（文本 JSON 工具协议），并显式给 `--ctx-size`。
+  - 真实模型下能产生 `token`、`tool_call`、`tool_result`、`final`，每个 query 恰好一个终结事件。
+  - `needs_confirmation` → `gaia_control: tool_decision` 的 allow / deny / always 往返；
+    `gaia_control: cancel`、`clear_history` 生效。
+  - 密钥只从环境变量注入（沿用凭据管理器 → 子进程环境），不出现在命令行、日志或配置里。
+- 把结论（包括失败样例）补进本文件。**DeepSeek 工具调用或 stdio 协议不通就停止，不进入工作项 2。**
+
+### 2. 宿主适配层
+
+- 在 Rust 宿主中新增独立的 gaiacpp runtime 模块，保留现有 Pi 实现；用配置项
+  `core = "pi" | "gaiacpp"` 选择，默认 `pi`。两种内核不能在同一会话里混用。
+- 启动参数：`--stdio --cwd <workspace>`、`--base-url https://api.deepseek.com/v1`
+  （必须以 `/v1` 结尾，否则会被改写成 `/api/v1`）、`--api-key-env`、`--ctx-size`、
+  `--native-tools always`（`auto` 对未知的 DeepSeek 模型会退回文本 JSON 工具协议）；
+  设 `GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768` 和独立的 `GAIA_HOME`；
+  不默认使用 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。
+- `gaiacpp` 路径与版本可配置并校验；安装包体积和分发方式（随包 / 首个托管二进制）在实现阶段
+  根据实测决定。`GAIA_HOME` 指到简 Pi 数据目录下的独立子目录，避免污染用户已有的 `~/.gaia`。
+- 复用并改造 [runtime.rs](../src-tauri/src/runtime.rs) 的进程监督和 JSONL 行长限制；协议从
+  “请求 id 匹配响应”改成“一次 query 的事件流”，并发取消与 query 串行要分别处理。
+
+### 3. 协议映射
+
+| 简 Pi 操作 | gaiacpp `--stdio` |
+| --- | --- |
+| 发送用户消息 | stdin：`{"gaia_query":"..."}` |
+| 中止 | `{"gaia_control":"cancel"}` |
+| 审批回执 | `{"gaia_control":"tool_decision","decision":"allow\|deny\|always","confirm_id":"..."}` |
+| 新会话 | `{"gaia_control":"clear_history"}` |
+| 流式正文 | `token` |
+| 工具卡片 | `tool_call` / `tool_result` |
+| 轮次结束 | `final` / `error`（同时清掉流式状态） |
+| 切换模型 | query `"/model <id>"`；`"/model"` 列举（需实测模型 id） |
+
+`needs_confirmation` 必须渲染成真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许）；
+不能让审批请求悬空等 15 分钟，也不能自动同意。恢复会话首版只恢复前端自己持久化的历史；
+不要沿用 Pi 的 `get_messages` 路径。
+
+### 4. 命令与配置
+
+- gaiacpp 模式首版只开放：普通对话、`/new`、`/abort`、`/model`、`/models`、`/key`、`/reload`、
+  `/clear`、`/help`、`/quit`、`/doctor`。其余命令在该模式下明确提示“gaiacpp 内核不支持”，
+  不能把 `/steer`、`/thinking` 等转成普通 prompt 发给模型。
+- 设置思考等级用启动参数 `--effort` / `GAIA_REASONING_EFFORT`（需重启）；不做运行中切换。
+- 模型、provider、workspace 等配置写入独立字段，不能与 Pi 的 `agent.sessionId` 等互相覆盖。
+- `README.md`、`AGENTS.md` 中“Pi 是不可修改内核”的约束在实现 gaiacpp 后要改成双内核描述；
+  本阶段只加计划，不改这些约束。
+
+### 5. 验证与验收
+
+- 单元测试：gaiacpp 事件解析、工具卡片归并、审批状态、终止事件、进程退出 / 超时 / 超长行。
+- 集成测试：假子进程覆盖协议与故障；真实 gaiacpp 冒烟由环境变量开启，不进入默认 `npm test`。
+- 验收：DeepSeek 下真实一轮回答可流式显示；一次文件写入能走审批并被拒绝 / 允许；取消在限定时间内
+  回到 idle；进程异常退出后 UI 收尾并说明原因；Pi 模式回归 `npm run typecheck`、`npm test`、
+  `cargo check` 仍通过。
+- 记录 gaiacpp 单文件大小、冷启动时间、典型任务内存，和 Pi 对比后再决定是否把默认内核切过去。
+
+## 明确不在本阶段
+
+- 不改 gaiacpp 上游源码，不做 Lemonade 模型管理、语音、浏览器、自我改进。
+- 不删除 Pi RPC 路径，不自动把旧会话迁移到 gaiacpp。
+- 不在默认路径启用无审批执行；不把 `--dangerously-skip-permissions` 暴露成普通按钮。
+
+## 停止条件
+
+以下任一情况成立就保留 Pi 为默认内核并停下：DeepSeek 原生工具调用经上述参数仍不可用；
+stdio 协议在 v0.28.0 的 Windows 二进制上不稳定；审批 / 取消无法可靠闭环；或接入后安装包与内存
+收益明显低于 Pi 路径。

@@ -13,7 +13,7 @@ type Rt<'a> = State<'a, Arc<Runtime>>;
 pub async fn get_bootstrap_state(rt: Rt<'_>, app: AppHandle) -> Result<Value, String> {
     let cfg = rt.config().await;
     let root = config::data_dir();
-    let location = match locate(&cfg, &root).await {
+    let pi_location = match locate(&cfg, &root).await {
         Ok(loc) => json!({
             "found": true,
             "program": loc.program,
@@ -22,11 +22,23 @@ pub async fn get_bootstrap_state(rt: Rt<'_>, app: AppHandle) -> Result<Value, St
         }),
         Err(e) => json!({ "found": false, "error": e }),
     };
+    let gaiacpp_location = match crate::gaiacpp::locate(&cfg, &root).await {
+        Ok(loc) => json!({
+            "found": true,
+            "program": loc.program,
+            "display": loc.display,
+            "version": loc.version,
+            "expectedVersion": loc.expected_version,
+        }),
+        Err(e) => json!({ "found": false, "error": e }),
+    };
     Ok(json!({
         "appVersion": app.package_info().version.to_string(),
         "dataDir": root,
+        "core": if cfg.is_gaiacpp() { "gaiacpp" } else { "pi" },
         "config": cfg,
-        "pi": location,
+        "pi": pi_location,
+        "gaiacpp": gaiacpp_location,
         "runtime": rt.snapshot().await,
     }))
 }
@@ -65,17 +77,12 @@ pub async fn agent_new_session(rt: Rt<'_>) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn agent_get_state(rt: Rt<'_>) -> Result<Value, String> {
-    rt.command(json!({"type":"get_state"}), std::time::Duration::from_secs(15))
-        .await
+    rt.get_state().await
 }
 
 #[tauri::command]
 pub async fn agent_get_messages(rt: Rt<'_>) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"get_messages"}),
-        std::time::Duration::from_secs(20),
-    )
-    .await
+    rt.get_messages().await
 }
 
 #[tauri::command]
@@ -84,47 +91,27 @@ pub async fn agent_set_model(
     provider: String,
     model_id: String,
 ) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"set_model","provider":provider,"modelId":model_id}),
-        std::time::Duration::from_secs(30),
-    )
-    .await
+    rt.set_model(&provider, &model_id).await
 }
 
 #[tauri::command]
 pub async fn agent_get_models(rt: Rt<'_>) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"get_available_models"}),
-        std::time::Duration::from_secs(20),
-    )
-    .await
+    rt.get_models().await
 }
 
 #[tauri::command]
 pub async fn agent_set_thinking(rt: Rt<'_>, level: String) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"set_thinking_level","level":level}),
-        std::time::Duration::from_secs(15),
-    )
-    .await
+    rt.set_thinking(&level).await
 }
 
 #[tauri::command]
 pub async fn agent_get_commands(rt: Rt<'_>) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"get_commands"}),
-        std::time::Duration::from_secs(15),
-    )
-    .await
+    rt.get_commands().await
 }
 
 #[tauri::command]
 pub async fn agent_bash(rt: Rt<'_>, command: String) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"bash","command":command}),
-        std::time::Duration::from_secs(300),
-    )
-    .await
+    rt.bash(&command).await
 }
 
 #[tauri::command]
@@ -133,12 +120,17 @@ pub async fn agent_ui_send(rt: Rt<'_>, value: Value) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn agent_tool_decision(
+    rt: Rt<'_>,
+    confirm_id: String,
+    decision: String,
+) -> Result<Value, String> {
+    rt.tool_decision(&confirm_id, &decision).await
+}
+
+#[tauri::command]
 pub async fn agent_compact(rt: Rt<'_>) -> Result<Value, String> {
-    rt.command(
-        json!({"type":"compact"}),
-        std::time::Duration::from_secs(300),
-    )
-    .await
+    rt.compact().await
 }
 
 #[tauri::command]
@@ -246,6 +238,9 @@ pub async fn pi_cli_run(
     timeout_secs: Option<u64>,
 ) -> Result<Value, String> {
     let cfg = rt.config().await;
+    if cfg.is_gaiacpp() {
+        return Err("gaiacpp 内核不支持 Pi CLI 命令".into());
+    }
     let root = config::data_dir();
     let loc = locate(&cfg, &root).await?;
 

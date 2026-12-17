@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import type { ChatMessage, OrbState, RuntimeState } from "./types";
+import type { ChatMessage, CoreName, OrbState, RuntimeState } from "./types";
 
 let seq = 0;
 
@@ -10,8 +10,9 @@ export function nextId(prefix = "m"): string {
 
 export const messages = signal<ChatMessage[]>([]);
 export const runtimeState = signal<RuntimeState>("stopped");
-export const runtimeDetail = signal<string>("尚未连接 Pi 核心");
+export const runtimeDetail = signal<string>("尚未连接内核");
 export const orbState = signal<OrbState>("idle");
+export const activeCore = signal<CoreName>("pi");
 export const slashOpen = signal(false);
 export const slashQuery = signal("");
 export const micEnabled = signal(false);

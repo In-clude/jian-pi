@@ -24,7 +24,24 @@ export interface ToolBlock {
   endedAt?: number;
 }
 
-export type Block = TextBlock | ThinkingBlockData | ToolBlock;
+export type ApprovalDecision = "allow" | "deny" | "always";
+
+export interface ApprovalBlock {
+  kind: "approval";
+  id: string;
+  action: string;
+  summary: string;
+  risk?: string;
+  alwaysScope?: string;
+  state: "pending" | ApprovalDecision | "timeout";
+  startedAt: number;
+  endedAt?: number;
+  reason?: string;
+}
+
+export type Block = TextBlock | ThinkingBlockData | ToolBlock | ApprovalBlock;
+
+export type CoreName = "pi" | "gaiacpp";
 
 export interface ChatMessage {
   id: string;

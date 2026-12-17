@@ -476,6 +476,103 @@ textarea {
   white-space: pre-wrap;
 }
 
+.approval {
+  margin: 8px 0;
+  padding: 9px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 10px;
+  background: rgba(120, 53, 15, 0.16);
+}
+
+.approval.state-allow,
+.approval.state-always {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(6, 78, 59, 0.18);
+}
+
+.approval.state-deny,
+.approval.state-timeout {
+  border-color: rgba(251, 113, 133, 0.3);
+  background: rgba(127, 29, 29, 0.14);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.approval-title {
+  color: #fde68a;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.approval.state-allow .approval-title,
+.approval.state-always .approval-title {
+  color: #6ee7b7;
+}
+
+.approval.state-deny .approval-title,
+.approval.state-timeout .approval-title {
+  color: #fda4af;
+}
+
+.approval-risk {
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 4px;
+  color: #fcd34d;
+  font-size: 10px;
+}
+
+.approval-summary {
+  margin-top: 6px;
+  color: #e2e8f0;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.approval-actions .btn {
+  padding: 5px 9px;
+  font-size: 11.5px;
+}
+
+.approval-allow {
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+
+.approval-allow:hover {
+  background: rgba(6, 78, 59, 0.4);
+  border-color: rgba(52, 211, 153, 0.7);
+}
+
+.approval-deny {
+  border-color: rgba(251, 113, 133, 0.45);
+  color: #fda4af;
+}
+
+.approval-deny:hover {
+  background: rgba(127, 29, 29, 0.35);
+  border-color: rgba(251, 113, 133, 0.7);
+}
+
+.approval-resolved {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
 .composer {
   position: relative;
   padding: 8px 10px 10px;

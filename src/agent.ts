@@ -1,8 +1,11 @@
+import { effect } from "@preact/signals";
 import { call, isTauri, on } from "./ipc";
 import {
+  activeCore,
   appendMessage,
   appendSystem,
   appendUser,
+  clearMessages,
   dynamicCommands,
   messages,
   nextId,
@@ -12,7 +15,14 @@ import {
   trayAvailable,
   trayDetail,
 } from "./store";
-import type { Block, ChatMessage, RuntimeState } from "./types";
+import type {
+  ApprovalBlock,
+  ApprovalDecision,
+  Block,
+  ChatMessage,
+  CoreName,
+  RuntimeState,
+} from "./types";
 
 type Json = Record<string, unknown>;
 type Unlisten = () => void;
@@ -147,16 +157,370 @@ function upsertTool(
   });
 }
 
+const GAIA_HISTORY_KEY = "jianpi.gaiacpp.history.v1";
+let historyDisposer: (() => void) | null = null;
+let historyTimer: ReturnType<typeof setTimeout> | null = null;
+
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function sanitizeStoredBlock(raw: unknown): Block | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const kind = str(rec.kind);
+  if (kind === "text") {
+    const text = str(rec.text);
+    return text ? { kind: "text", text } : null;
+  }
+  if (kind === "thinking") {
+    const text = str(rec.text);
+    if (!text) return null;
+    return {
+      kind: "thinking",
+      text,
+      startedAt: finiteNumber(rec.startedAt, Date.now()),
+      endedAt: optionalNumber(rec.endedAt),
+      collapsed: rec.collapsed !== false,
+    };
+  }
+  if (kind === "tool") {
+    const state = str(rec.state);
+    return {
+      kind: "tool",
+      id: str(rec.id, nextId("tool")),
+      name: str(rec.name, "tool"),
+      args: rec.args,
+      // 运行中的工具在恢复时不可能再收到结果，按被中断处理。
+      state: state === "ok" ? "ok" : "error",
+      result: typeof rec.result === "string" ? rec.result : undefined,
+      startedAt: finiteNumber(rec.startedAt, Date.now()),
+      endedAt: optionalNumber(rec.endedAt),
+    };
+  }
+  if (kind === "approval") {
+    const state = str(rec.state);
+    const approvalState: ApprovalBlock["state"] =
+      state === "allow" || state === "deny" || state === "always" || state === "timeout"
+        ? state
+        : "timeout";
+    const id = str(rec.id);
+    if (!id) return null;
+    return {
+      kind: "approval",
+      id,
+      action: str(rec.action, "tool"),
+      summary: str(rec.summary),
+      risk: typeof rec.risk === "string" ? rec.risk : undefined,
+      alwaysScope: typeof rec.alwaysScope === "string" ? rec.alwaysScope : undefined,
+      state: approvalState,
+      startedAt: finiteNumber(rec.startedAt, Date.now()),
+      endedAt: optionalNumber(rec.endedAt),
+      reason: typeof rec.reason === "string" ? rec.reason : undefined,
+    };
+  }
+  return null;
+}
+
+function sanitizeForStorage(list: ChatMessage[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  for (const message of list) {
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const blocks: Block[] = [];
+    for (const block of message.blocks) {
+      if (block.kind === "tool" && block.state === "running") {
+        blocks.push({ ...block, state: "error", endedAt: block.endedAt ?? Date.now() });
+      } else if (block.kind === "approval" && block.state === "pending") {
+        blocks.push({
+          ...block,
+          state: "timeout",
+          reason: "interrupted",
+          endedAt: block.endedAt ?? Date.now(),
+        });
+      } else {
+        blocks.push(block);
+      }
+    }
+    if (blocks.length > 0) {
+      out.push({ ...message, streaming: false, blocks });
+    }
+  }
+  return out;
+}
+
+function saveGaiaHistory(list: ChatMessage[]): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const messagesToSave = sanitizeForStorage(list);
+    if (messagesToSave.length === 0) {
+      localStorage.removeItem(GAIA_HISTORY_KEY);
+      return;
+    }
+    localStorage.setItem(
+      GAIA_HISTORY_KEY,
+      JSON.stringify({ version: 1, messages: messagesToSave }),
+    );
+  } catch {
+    // 存储不可用或已满时只影响显示历史恢复，不影响对话。
+  }
+}
+
+function loadGaiaHistory(): ChatMessage[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(GAIA_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = asRecord(JSON.parse(raw));
+    const list = asArray(parsed?.messages);
+    const out: ChatMessage[] = [];
+    for (const item of list) {
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const role = str(rec.role);
+      if (role !== "user" && role !== "assistant") continue;
+      const blocks: Block[] = [];
+      for (const rawBlock of asArray(rec.blocks)) {
+        const block = sanitizeStoredBlock(rawBlock);
+        if (block) blocks.push(block);
+      }
+      if (blocks.length === 0) continue;
+      out.push({
+        id: str(rec.id, nextId(role === "user" ? "u" : "a")),
+        role,
+        ts: finiteNumber(rec.ts, Date.now()),
+        blocks: blocks.map((block) =>
+          block.kind === "tool" && block.state === "running"
+            ? { ...block, state: "error" as const, endedAt: block.endedAt ?? Date.now() }
+            : block.kind === "approval" && block.state === "pending"
+              ? {
+                  ...block,
+                  state: "timeout" as const,
+                  reason: block.reason ?? "interrupted",
+                  endedAt: block.endedAt ?? Date.now(),
+                }
+              : block,
+        ),
+        streaming: false,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function stopHistoryPersistence(): void {
+  historyDisposer?.();
+  historyDisposer = null;
+  if (historyTimer !== null) {
+    clearTimeout(historyTimer);
+    historyTimer = null;
+  }
+}
+
+function startHistoryPersistence(core: CoreName): void {
+  stopHistoryPersistence();
+  if (core !== "gaiacpp") return;
+  historyDisposer = effect(() => {
+    const list = messages.value;
+    if (historyTimer !== null) clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => {
+      historyTimer = null;
+      saveGaiaHistory(list);
+    }, 150);
+  });
+}
+
+function restoreGaiaHistory(): void {
+  const restored = loadGaiaHistory();
+  if (restored.length === 0) return;
+  messages.value = restored;
+  appendSystem("已恢复上次会话显示（gaiacpp 内核不保存持久上下文）。", "会话");
+}
+
+function normalizeToolArgs(args: unknown): unknown {
+  if (typeof args !== "string") return args;
+  const trimmed = args.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return args;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return args;
+  }
+}
+
+function formatToolResult(data: unknown): string {
+  if (typeof data === "string") return data;
+  const rec = asRecord(data);
+  if (rec) {
+    const text = str(rec.text);
+    if (text) return text;
+  }
+  if (data === undefined || data === null) return "";
+  try {
+    return JSON.stringify(data, null, 2);
+  } catch {
+    return String(data);
+  }
+}
+
+function toolResultIsError(data: unknown): boolean {
+  const rec = asRecord(data);
+  if (!rec) return false;
+  if (rec.ok === false || rec.is_error === true || rec.isError === true) return true;
+  return typeof rec.error === "string" && rec.error.length > 0;
+}
+
+function addGaiaTool(id: string, name: string, args: unknown): void {
+  const assistant = ensureAssistant();
+  patchMessage(assistant, (m) => ({
+    ...m,
+    blocks: [
+      ...m.blocks,
+      {
+        kind: "tool",
+        id,
+        name: name || "tool",
+        args: normalizeToolArgs(args),
+        state: "running",
+        startedAt: Date.now(),
+      },
+    ],
+  }));
+}
+
+function resolveGaiaTool(idHint: string, toolName: string, data: unknown): void {
+  const assistant = ensureAssistant();
+  patchMessage(assistant, (m) => {
+    const blocks: Block[] = [...m.blocks];
+    let index = -1;
+    if (idHint) {
+      index = blocks.findIndex((b) => b.kind === "tool" && b.id === idHint);
+    }
+    if (index < 0) {
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const b = blocks[i];
+        if (b && b.kind === "tool" && b.state === "running" && b.name === toolName) {
+          index = i;
+          break;
+        }
+      }
+    }
+    if (index < 0) {
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const b = blocks[i];
+        if (b && b.kind === "tool" && b.state === "running") {
+          index = i;
+          break;
+        }
+      }
+    }
+    const state = toolResultIsError(data) ? ("error" as const) : ("ok" as const);
+    const result = formatToolResult(data);
+    if (index >= 0) {
+      const old = blocks[index];
+      if (old && old.kind === "tool") {
+        blocks[index] = { ...old, state, result, endedAt: Date.now() };
+      }
+    } else {
+      blocks.push({
+        kind: "tool",
+        id: idHint || nextId("tool"),
+        name: toolName || "tool",
+        state,
+        result,
+        startedAt: Date.now(),
+        endedAt: Date.now(),
+      });
+    }
+    return { ...m, blocks };
+  });
+}
+
+function addGaiaApproval(event: Json): void {
+  const confirmId = str(event.confirm_id).trim();
+  if (!confirmId) return;
+  const exists = messages.value.some((m) =>
+    m.blocks.some((b) => b.kind === "approval" && b.id === confirmId),
+  );
+  if (exists) return;
+  const assistant = ensureAssistant();
+  const risk = str(event.risk).trim();
+  const alwaysScope = str(event.always_scope).trim();
+  patchMessage(assistant, (m) => ({
+    ...m,
+    blocks: [
+      ...m.blocks,
+      {
+        kind: "approval",
+        id: confirmId,
+        action: str(event.action, "tool"),
+        summary: str(event.summary),
+        risk: risk || undefined,
+        alwaysScope: alwaysScope || undefined,
+        state: "pending",
+        startedAt: Date.now(),
+      },
+    ],
+  }));
+}
+
+function resolveGaiaApproval(event: Json): void {
+  const confirmId = str(event.confirm_id).trim();
+  if (!confirmId) return;
+  const decision = str(event.decision).trim();
+  const nextState: ApprovalBlock["state"] =
+    decision === "allow" || decision === "deny" || decision === "always" ? decision : "timeout";
+  const reason = str(event.reason).trim() || undefined;
+  messages.value = messages.value.map((m) => {
+    if (!m.blocks.some((b) => b.kind === "approval" && b.id === confirmId && b.state === "pending")) {
+      return m;
+    }
+    return {
+      ...m,
+      blocks: m.blocks.map((b) =>
+        b.kind === "approval" && b.id === confirmId && b.state === "pending"
+          ? { ...b, state: nextState, reason, endedAt: Date.now() }
+          : b,
+      ),
+    };
+  });
+}
+
+export async function respondApproval(
+  confirmId: string,
+  decision: ApprovalDecision,
+): Promise<void> {
+  try {
+    await call("agent_tool_decision", { confirmId, decision });
+  } catch (e) {
+    appendSystem(`审批回执失败：${String(e)}`, "审批");
+  }
+}
+
 function finalizeStreaming(): void {
-  // agent_settled / Pi 退出后不可能再有工具在运行；残留的 running 只能是被打断的调用。
+  // 内核收尾或退出后不可能再有工具/审批在等待；残留的只能是中断的调用或审批。
   messages.value = messages.value.map((m) => ({
     ...m,
     streaming: false,
-    blocks: m.blocks.map((b) =>
-      b.kind === "tool" && b.state === "running"
-        ? { ...b, state: "error" as const, endedAt: Date.now() }
-        : b,
-    ),
+    blocks: m.blocks.map((b) => {
+      if (b.kind === "tool" && b.state === "running") {
+        return { ...b, state: "error" as const, endedAt: Date.now() };
+      }
+      if (b.kind === "approval" && b.state === "pending") {
+        return {
+          ...b,
+          state: "timeout" as const,
+          reason: b.reason ?? "interrupted",
+          endedAt: Date.now(),
+        };
+      }
+      return b;
+    }),
   }));
   currentAssistant = null;
 }
@@ -379,14 +743,110 @@ export function handlePiEvent(payload: unknown): void {
   }
 }
 
+/**
+ * gaiacpp --stdio 事件 → 单对话框。工具事件没有 id，按最近一个同名运行中卡片归并；
+ * 审批卡与工具卡都收进当前助手气泡，final/error 必须把本轮流式状态收尾。
+ */
+export function handleGaiaEvent(payload: unknown): void {
+  const event = asRecord(payload);
+  if (!event) return;
+  const type = str(event.type);
+
+  switch (type) {
+    case "status": {
+      if (event.retracts_answer === true) {
+        const id = currentAssistant;
+        if (id) {
+          patchMessage(id, (m) => ({
+            ...m,
+            blocks: m.blocks.filter((b) => b.kind !== "text"),
+          }));
+        }
+      }
+      return;
+    }
+    case "token": {
+      const id = ensureAssistant();
+      appendText(id, str(event.delta));
+      orbState.value = "thinking";
+      return;
+    }
+    case "tool_call": {
+      const idHint = str(event.id) || str(event.call_id) || str(event.tool_call_id);
+      addGaiaTool(idHint || nextId("tool"), str(event.tool, "tool"), event.args);
+      orbState.value = "thinking";
+      return;
+    }
+    case "tool_result": {
+      const idHint = str(event.id) || str(event.call_id) || str(event.tool_call_id);
+      resolveGaiaTool(idHint, str(event.tool, "tool"), event.data);
+      return;
+    }
+    case "needs_confirmation": {
+      addGaiaApproval(event);
+      orbState.value = "thinking";
+      return;
+    }
+    case "approval_resolved": {
+      resolveGaiaApproval(event);
+      return;
+    }
+    case "model_changed": {
+      const model = str(event.model).trim();
+      if (model) appendSystem(`已切换模型：${model}`, "模型");
+      return;
+    }
+    case "final": {
+      const answer = str(event.answer);
+      const existing =
+        currentAssistant && messages.value.some((m) => m.id === currentAssistant)
+          ? currentAssistant
+          : null;
+      if (existing || answer.trim().length > 0) {
+        const id = existing ?? ensureAssistant();
+        const hasText = messages.value.some(
+          (m) =>
+            m.id === id && m.blocks.some((b) => b.kind === "text" && b.text.length > 0),
+        );
+        if (answer && !hasText) appendText(id, answer);
+      }
+      finalizeStreaming();
+      orbState.value = "idle";
+      return;
+    }
+    case "error": {
+      const detail = str(event.detail).trim() || "gaiacpp 返回错误（无详情）";
+      const id = ensureAssistant();
+      patchMessage(id, (m) => ({
+        ...m,
+        blocks: [...m.blocks, { kind: "text", text: `请求失败：${detail}` }],
+      }));
+      finalizeStreaming();
+      orbState.value = "idle";
+      return;
+    }
+    default:
+      return;
+  }
+}
+
 let trayWarningShown = false;
 
 export function handleRuntimeState(state: RuntimeState, detail: string): void {
   runtimeState.value = state;
   runtimeDetail.value = detail;
   if (state === "stopped" || state === "failed") {
-    // Pi 退出时不会发 agent_settled；不收尾的话下一次回复会并进旧气泡。
+    // 内核退出时不会再有终结事件；不收尾的话下一次回复会并进旧气泡。
     finalizeStreaming();
+  }
+  if (state === "failed" && activeCore.value === "gaiacpp") {
+    const text = detail.trim() || "gaiacpp 进程异常退出";
+    const alreadyShown = messages.value.some(
+      (m) =>
+        m.role === "system" &&
+        m.blocks.some((b) => b.kind === "text" && b.text.includes(text)),
+    );
+    if (!alreadyShown) appendSystem(text, "gaiacpp 内核");
   }
   if (state === "failed") orbState.value = "idle";
   else if (state === "busy" || state === "starting") orbState.value = "thinking";
@@ -413,7 +873,12 @@ async function refreshTrayStatus(): Promise<void> {
   }
 }
 
-export async function initAgent(): Promise<void> {  if (!isTauri()) {
+function coreFrom(value: unknown): CoreName {
+  return str(value) === "gaiacpp" ? "gaiacpp" : "pi";
+}
+
+export async function initAgent(): Promise<void> {
+  if (!isTauri()) {
     runtimeDetail.value = "浏览器预览模式";
     appendSystem("当前在浏览器预览中运行；Tauri 命令不可用。", "简 Pi");
     return;
@@ -425,6 +890,7 @@ export async function initAgent(): Promise<void> {  if (!isTauri()) {
     ),
   );
   unlisteners.push(await on<unknown>("agent:event", handlePiEvent));
+  unlisteners.push(await on<unknown>("agent:gaiacpp-event", handleGaiaEvent));
 
   void call("ui_set_scale", { dpr: window.devicePixelRatio }).catch(() => undefined);
   window.setTimeout(() => {
@@ -433,6 +899,39 @@ export async function initAgent(): Promise<void> {  if (!isTauri()) {
 
   try {
     const boot = asRecord(await call<unknown>("get_bootstrap_state"));
+    const core = coreFrom(boot?.core);
+    stopHistoryPersistence();
+    activeCore.value = core;
+    dynamicCommands.value = [];
+    if (core === "gaiacpp") {
+      const gaia = asRecord(boot?.gaiacpp);
+      if (gaia?.found !== true) {
+        runtimeDetail.value = "gaiacpp 未就绪";
+        appendSystem(
+          `${str(gaia?.error, "未找到 gaiacpp 运行时")}\n可在 config.json 配置 gaiacpp.binary / gaiacpp.managedVersion，或设置环境变量 JIANPI_GAIACPP_BIN。`,
+          "gaiacpp 未就绪",
+        );
+        return;
+      }
+      const version = str(gaia?.version, "unknown");
+      runtimeDetail.value = `gaiacpp ${version}`;
+      appendSystem(`gaiacpp ${version} 已找到：${str(gaia?.display)}`, "启动");
+      restoreGaiaHistory();
+      try {
+        await call("agent_start");
+      } catch (e) {
+        const text = String(e);
+        const alreadyShown = messages.value.some(
+          (m) =>
+            m.role === "system" &&
+            m.blocks.some((b) => b.kind === "text" && b.text.includes(text)),
+        );
+        if (!alreadyShown) appendSystem(text, "gaiacpp 启动失败");
+      } finally {
+        startHistoryPersistence("gaiacpp");
+      }
+      return;
+    }
     const pi = asRecord(boot?.pi);
     const found = pi?.found === true;
     if (!found) {
@@ -462,7 +961,7 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
   if (!text.trim()) return;
   if (!isTauri()) {
     appendUser(text);
-    appendSystem("浏览器预览模式：Pi 未连接。", "简 Pi");
+    appendSystem("浏览器预览模式：内核未连接。", "简 Pi");
     return;
   }
   appendUser(text);
@@ -471,6 +970,37 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
   } catch (e) {
     appendSystem(String(e), "发送失败");
   }
+}
+
+/**
+ * `/reload` 用：重启后重新读取当前内核。内核切换时清空旧内核界面，
+ * 避免把两个内核的会话混在同一个对话里；gaiacpp 恢复前端自己保存的历史。
+ */
+export async function restartCore(): Promise<{ core: CoreName; changed: boolean }> {
+  await call("agent_restart");
+  const boot = asRecord(await call<unknown>("get_bootstrap_state"));
+  const next = coreFrom(boot?.core);
+  if (next === activeCore.value) {
+    return { core: next, changed: false };
+  }
+  const previous = activeCore.value;
+  stopHistoryPersistence();
+  activeCore.value = next;
+  dynamicCommands.value = [];
+  clearMessages();
+  if (next === "gaiacpp") {
+    restoreGaiaHistory();
+    startHistoryPersistence("gaiacpp");
+  } else if (previous === "gaiacpp") {
+    try {
+      const history = await call<unknown>("agent_get_messages");
+      hydrateMessages(history);
+      await loadDynamicCommands();
+    } catch (e) {
+      appendSystem(String(e), "会话恢复失败");
+    }
+  }
+  return { core: next, changed: true };
 }
 
 export async function loadDynamicCommands(): Promise<void> {
@@ -502,6 +1032,7 @@ export async function runPiCommand(command: string): Promise<unknown> {
 }
 
 export function disposeAgent(): void {
+  stopHistoryPersistence();
   for (const un of unlisteners) un();
   unlisteners = [];
 }

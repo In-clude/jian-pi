@@ -1,6 +1,7 @@
 mod autostart;
 mod commands;
 mod config;
+mod gaiacpp;
 mod integrity;
 mod runtime;
 mod secrets;
@@ -252,6 +253,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_get_commands,
             commands::agent_bash,
             commands::agent_ui_send,
+            commands::agent_tool_decision,
             commands::agent_compact,
             commands::config_get,
             commands::config_set,

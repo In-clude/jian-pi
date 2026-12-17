@@ -9,24 +9,29 @@
 
 简 Pi（JianPi）是一个 Windows 桌面 AI Agent：
 
-- **Pi（`@earendil-works/pi-coding-agent`）是不可修改的 Agent 内核**，只通过 RPC 子进程接入
+- **双内核，均可选但都不可修改**：默认是 Pi（`@earendil-works/pi-coding-agent`，RPC 子进程）；
+  可选 `gaiacpp`（amd/gaia 的 C++17 agent core，`--stdio` JSONL 子进程）。两者只通过线协议接入，
+  不 fork/patch 上游源码
 - **Tauri 2 + Preact** 提供单窗口界面
 - 体积尽量小、可后台运行、可维护其他 Agent
 - 前端只有对话窗口，所有功能通过斜杠命令进入
-- 当前完成 Phase 0 / Phase 1；`/voice`、`/browser`、`/self`、`/agent` 仍是占位
+- 当前完成 Phase 0 / Phase 1，以及 Phase 1.5 的 gaiacpp 可选内核适配（Pi 仍是默认内核）；
+  `/voice`、`/browser`、`/self`、`/agent` 仍是占位
 
 不要把“未来阶段”的功能提前硬编码成已实现状态。
 
 ## 2. 不可破坏的约束
 
-1. **不要 fork、patch 或修改 Pi 源码**。升级 Pi 时项目必须能直接替换版本。
+1. **不要 fork、patch 或修改 Pi / gaiacpp 源码**。升级时项目必须能直接替换版本；Pi 仍是默认内核，验收通过前不删除 Pi RPC 路径。
 2. **不要新增设置页、侧栏、路由或多窗口**。保持单对话框 + 斜杠命令。
-3. **不要让应用命令进入模型**。`/help`、`/config`、`/new` 等由应用自己执行，不能作为 prompt 发给 Pi。
+3. **不要让应用命令进入模型**。`/help`、`/config`、`/new` 等由应用自己执行，不能作为 prompt 发给内核；gaiacpp 模式下未开放的命令必须明确提示“gaiacpp 内核不支持”，不能转成普通 prompt。
 4. **不要把 API Key 写进配置文件、日志、对话或 Git**。只用 Windows 凭据管理器。
 5. **不要在托盘不可用时隐藏窗口**。托盘注册失败就最小化到任务栏，不能把窗口“弄丢”。
 6. **不要在 release 构建开启 WebView2 远程调试端口**。只允许 `#[cfg(debug_assertions)]`。
 7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
 8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
+9. **gaiacpp 默认不启用无审批执行**：不默认传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`；`needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）。
+10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，首版只恢复前端持久化的显示历史；gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
 
 ## 3. 技术栈与目录
 
@@ -41,11 +46,12 @@
 | 路径 | 作用 |
 | --- | --- |
 | `src/App.tsx` | 单窗口、斜杠命令分发 |
-| `src/agent.ts` | Pi 事件 → UI、启动/会话/命令 |
+| `src/agent.ts` | Pi / gaiacpp 事件 → UI、启动/会话/命令、gaiacpp 前端历史 |
 | `src/store.ts` | signals 状态 |
 | `src/commands/` | 命令解析、注册表、测试 |
 | `src/components/` | Header、Transcript、Composer、Orb、KeyPrompt |
 | `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
+| `src-tauri/src/gaiacpp.rs` | gaiacpp `--stdio` 子进程、JSONL、审批/超时、取消、进程监督 |
 | `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
 | `src-tauri/src/tray.rs` | 原生 Win32 托盘 |
 | `src-tauri/src/config.rs` | 配置、数据目录、原子保存 |
@@ -67,6 +73,7 @@ npm run tauri dev
 
 # Rust 检查
 cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml
 
 # 发布（含 NSIS、代码签名，并同步 release/）
 # 必须先映射 Cargo 依赖源码路径，否则构建账户用户名会被嵌进 exe
@@ -113,7 +120,9 @@ npm run tauri dev
 `appIntegrity` / `shellIntegrity` / `reason`，前端据此提示用户“以管理员运行或重启
 Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区；这是系统行为，不是 bug。
 
-## 6. Pi RPC 约定
+## 6. 内核协议约定
+
+### Pi RPC
 
 - 启动：`pi --mode rpc --agent-dir <root>/agent --session-dir <root>/sessions --session-id <id> --name JianPi`
 - 协议是**严格 JSONL**，只能按 `\n` 切分；每行去掉尾部 `\r`
@@ -128,6 +137,18 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - `pi_cli_run` 必须显式传 `--agent-dir <root>/agent`，否则 Pi 会去写默认 `~/.pi` 并失败
 
 修改 Pi 协议相关代码后，至少验证一次真实的 `agent_start` + `get_state` + 一条命令响应。
+
+### gaiacpp `--stdio`
+
+- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`；`gaiacpp.effort` 非空时加 `--effort <word>`。`baseUrl` 必须以 `/v1` 结尾
+- 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
+- 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
+- stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
+- stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
+- 审批：宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批
+- 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
+- 只开放命令：普通对话、`/new`、`/abort`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
 
 ## 7. 前端约定
 
@@ -166,7 +187,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 1. `npm run typecheck` 通过
 2. `npm test` 通过（涉及解析/命令时）
 3. `cargo check --manifest-path src-tauri/Cargo.toml` 通过（涉及 Rust）
-4. 开发模式实际启动，能打开窗口、Pi 状态为“就绪”
+4. 开发模式实际启动，能打开窗口、当前内核状态为“就绪”（默认 Pi 为“就绪”）
 5. 改动的命令/按钮实际点过或调用过，而不是只看编译通过
 6. 涉及发布时，`npm run release` 成功并记录安装包大小
 7. 行为/命令/限制变化时同步更新 `README.md`；架构或协作规则变化时同步本文件
@@ -174,7 +195,8 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 ## 11. 分阶段范围
 
-- **Phase 0/1（当前）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
+- **Phase 0/1（当前基础）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
+- **Phase 1.5（可选适配已实现）**：以 amd/gaia 的 C++17 `gaiacpp`（`--stdio` JSONL）为第二内核，已完成协议、审批、宿主与前端适配；Pi 保留为默认内核，未替换或删除 Pi RPC 路径；不启用 daemon sidecar、不自动迁移旧会话。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
 - **Phase 2**：DeepSeek 在线 ASR/TTS、圆球四态、语音开关/探针
 - **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）
