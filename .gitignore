@@ -7,4 +7,5 @@ src-tauri/gen/
 *.log
 npm-debug.log*
 release/*.exe
+release/JianPiData/
 **/JianPiData/
