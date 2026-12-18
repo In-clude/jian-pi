@@ -13,7 +13,7 @@ export interface ThinkingBlockData {
   collapsed: boolean;
 }
 
-/** gaiacpp 只报告思考字数；这是瞬时进度，不是可展开的思考正文。 */
+/** gaiacpp 只报告思考词数；这是瞬时进度，不是可展开的思考正文。 */
 export interface ThinkingProgressBlock {
   kind: "thinking-progress";
   words: number;
