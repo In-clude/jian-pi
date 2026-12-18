@@ -603,9 +603,22 @@ textarea {
 }
 
 .approval-resolved {
-  margin-top: 7px;
+  margin-left: 2px;
   color: var(--muted);
   font-size: 11.5px;
+}
+
+.approval-toggle {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.approval-toggle:hover .approval-title {
+  text-decoration: underline;
 }
 
 .composer {

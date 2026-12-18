@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ApprovalBlock, ApprovalDecision, ChatMessage } from "../types";
 import { Markdown } from "./Markdown";
 
@@ -141,16 +141,20 @@ function ApprovalView({
   onDecision: (confirmId: string, decision: ApprovalDecision) => void;
 }) {
   const pending = block.state === "pending";
-  return (
-    <div class={`approval state-${block.state}`} role="group" aria-label="操作审批">
-      <div class="approval-head">
-        <span class="approval-title">
-          {block.reason === "auto" ? "自动允许" : "需要确认"} · {block.action}
-        </span>
-        {block.risk && <span class="approval-risk">{riskLabel(block.risk)}</span>}
-      </div>
-      <div class="approval-summary">{block.summary || "（无摘要）"}</div>
-      {pending ? (
+  const [expanded, setExpanded] = useState(false);
+  const head = (
+    <>
+      <span class="approval-title">
+        {block.reason === "auto" ? "自动允许" : "需要确认"} · {block.action}
+      </span>
+      {block.risk && <span class="approval-risk">{riskLabel(block.risk)}</span>}
+    </>
+  );
+  if (pending) {
+    return (
+      <div class="approval state-pending" role="group" aria-label="操作审批">
+        <div class="approval-head">{head}</div>
+        <div class="approval-summary">{block.summary || "（无摘要）"}</div>
         <div class="approval-actions">
           <button
             type="button"
@@ -180,9 +184,22 @@ function ApprovalView({
             本次会话始终允许
           </button>
         </div>
-      ) : (
-        <div class="approval-resolved">{approvalResolvedLabel(block)}</div>
-      )}
+      </div>
+    );
+  }
+  return (
+    <div class={`approval state-${block.state}`} role="group" aria-label="操作审批">
+      <button
+        type="button"
+        class="approval-head approval-toggle"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <span class="chevron">{expanded ? "▾" : "▸"}</span>
+        {head}
+        <span class="approval-resolved">{approvalResolvedLabel(block)}</span>
+      </button>
+      {expanded && <div class="approval-summary">{block.summary || "（无摘要）"}</div>}
     </div>
   );
 }
@@ -198,21 +215,30 @@ export function Transcript({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const lastLen = useRef(0);
+  // 用滚动位置判断是否贴底，而不是每次内容变化后重算：一次插入较大卡片时
+  // 重算距离会超过阈值，导致本该跟随的列表停住。
+  const stickToBottom = useRef(true);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     const gainedMessage = messages.length !== lastLen.current;
     lastLen.current = messages.length;
-    // 工具卡片、审批卡片和流式正文都在同一条消息里增长；只要用户贴近底部就跟随。
-    if (gainedMessage || nearBottom) {
+    // 新消息总是滑到底部；同一消息内增长（流式正文、工具和审批卡片）只在贴底时跟随。
+    if (gainedMessage || stickToBottom.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [messages]);
 
   return (
-    <div class="transcript" ref={ref}>
+    <div
+      class="transcript"
+      ref={ref}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      }}
+    >
       {messages.length === 0 && (
         <div class="empty">
           <p>直接输入，或输入 <code>/</code> 使用命令。</p>
