@@ -61,6 +61,12 @@ const appCommands: CommandSpec[] = [
     run: (ctx) => ctx.appendCard("语音", "在对话中输入 /voice 查看状态与用法。"),
   },
   {
+    name: "approval",
+    summary: "切换 gaiacpp 审批模式（手动确认 / 自动允许）",
+    args: "[manual|auto]",
+    source: "app",
+  },
+  {
     name: "browser",
     summary: "独立自动化浏览器（Phase 3）",
     args: "[launch|tabs|open <url>|stop|reset]",
@@ -124,6 +130,7 @@ export const GAIACPP_COMMANDS: readonly string[] = [
   "doctor",
   "provider",
   "voice",
+  "approval",
 ];
 
 export function commandSupportedByCore(name: string, core: CoreName): boolean {

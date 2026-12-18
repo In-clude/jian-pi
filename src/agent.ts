@@ -2,6 +2,7 @@ import { effect } from "@preact/signals";
 import { call, isTauri, on } from "./ipc";
 import {
   activeCore,
+  approvalMode,
   appendMessage,
   appendSystem,
   appendUser,
@@ -17,6 +18,7 @@ import {
 } from "./store";
 import { applyVoiceConfig, disposeVoice, maybeSpeakAssistantReply, stopSpeaking } from "./voice";
 import type {
+  ApprovalMode,
   ApprovalBlock,
   ApprovalDecision,
   Block,
@@ -503,6 +505,27 @@ export async function respondApproval(
   }
 }
 
+export function applyApprovalMode(raw: unknown): ApprovalMode {
+  approvalMode.value = str(raw).trim().toLowerCase() === "auto" ? "auto" : "manual";
+  return approvalMode.value;
+}
+
+export async function setApprovalMode(mode: ApprovalMode): Promise<void> {
+  try {
+    const data = asRecord(await call<unknown>("agent_set_approval_mode", { mode }));
+    const actual: ApprovalMode = str(data?.mode) === "auto" ? "auto" : "manual";
+    approvalMode.value = actual;
+    appendSystem(
+      actual === "auto"
+        ? "审批模式已切换为自动：gaiacpp 的读取、写入、bash 等审批请求将由宿主自动允许（工具仍受 workspace 与专用临时目录约束）；输入 /approval manual 可切回手动。"
+        : "审批模式已切换为手动：gaiacpp 的每次审批都会等待你确认。",
+      "审批",
+    );
+  } catch (e) {
+    appendSystem(`切换审批模式失败：${String(e)}`, "审批");
+  }
+}
+
 function finalizeStreaming(): void {
   // 内核收尾或退出后不可能再有工具/审批在等待；残留的只能是中断的调用或审批。
   messages.value = messages.value.map((m) => ({
@@ -902,7 +925,9 @@ export async function initAgent(): Promise<void> {
 
   try {
     const boot = asRecord(await call<unknown>("get_bootstrap_state"));
-    applyVoiceConfig(asRecord(asRecord(boot?.config)?.voice));
+    const bootConfig = asRecord(boot?.config);
+    applyVoiceConfig(asRecord(bootConfig?.voice));
+    applyApprovalMode(asRecord(bootConfig?.gaiacpp)?.approvalMode);
     const core = coreFrom(boot?.core);
     stopHistoryPersistence();
     activeCore.value = core;
@@ -984,6 +1009,7 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
 export async function restartCore(): Promise<{ core: CoreName; changed: boolean }> {
   await call("agent_restart");
   const boot = asRecord(await call<unknown>("get_bootstrap_state"));
+  applyApprovalMode(asRecord(asRecord(boot?.config)?.gaiacpp)?.approvalMode);
   const next = coreFrom(boot?.core);
   if (next === activeCore.value) {
     return { core: next, changed: false };

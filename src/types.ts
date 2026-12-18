@@ -25,6 +25,7 @@ export interface ToolBlock {
 }
 
 export type ApprovalDecision = "allow" | "deny" | "always";
+export type ApprovalMode = "manual" | "auto";
 
 export interface ApprovalBlock {
   kind: "approval";

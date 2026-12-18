@@ -128,7 +128,7 @@ export function Composer({
             class={`icon-btn mic ${voiceListening.value ? "on" : ""}`}
             title={
               voiceListening.value
-                ? "停止录音并识别"
+                ? "录音中：安静后自动停止，点击可提前结束"
                 : voiceEnabled.value
                   ? "开始语音输入"
                   : "语音已关闭（/voice on 开启）"

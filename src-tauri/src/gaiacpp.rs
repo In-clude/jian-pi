@@ -300,6 +300,11 @@ impl GaiaCppRuntime {
         let gaia_home = self.root.join("gaiacpp").join("home");
         std::fs::create_dir_all(&gaia_home)
             .map_err(|e| format!("无法创建 GAIA_HOME（{}）：{e}", gaia_home.display()))?;
+        // gaiacpp 的工具默认只能访问 workspace；把子进程的 TEMP/TMP 定向到这个显式
+        // 允许的专用目录，避免 bash/脚本因系统临时目录不在允许范围内而被拒绝。
+        let scratch = self.root.join("gaiacpp").join("tmp");
+        std::fs::create_dir_all(&scratch)
+            .map_err(|e| format!("无法创建 gaiacpp 临时目录（{}）：{e}", scratch.display()))?;
 
         let (env_name, secret_name) = cfg.gaiacpp.key_env()?;
         let key = self.resolve_api_key(&env_name, &secret_name)?;
@@ -317,6 +322,7 @@ impl GaiaCppRuntime {
         let args = build_args_resolved(
             &cfg.gaiacpp,
             &workspace,
+            &scratch,
             env_name,
             &launch_base_url,
             &model,
@@ -329,6 +335,9 @@ impl GaiaCppRuntime {
             .env("GAIA_HOME", &gaia_home)
             .env("GAIA_RESEND_REASONING", "1")
             .env("GAIA_REASONING_BUDGET", "32768")
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
+            .env("TMPDIR", &scratch)
             // 密钥只通过子进程环境注入，不进入命令行、配置、日志或对话。
             .env(env_name, key)
             .stdin(Stdio::piped())
@@ -552,6 +561,34 @@ impl GaiaCppRuntime {
                 let summary = str_field(&value, "summary");
                 let risk = opt_str_field(&value, "risk");
                 let always_scope = opt_str_field(&value, "always_scope");
+                if self.cfg.read().await.gaiacpp.is_auto_approval() {
+                    let sender = {
+                        let inner = self.inner.lock().await;
+                        if inner.generation != generation {
+                            return;
+                        }
+                        inner.stdin_tx.clone()
+                    };
+                    let Some(sender) = sender else {
+                        tracing::warn!(
+                            "gaiacpp needs_confirmation in auto mode but stdin is unavailable"
+                        );
+                        return;
+                    };
+                    if sender
+                        .send(tool_decision_line(&confirm_id, "allow"))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            "failed to auto-approve gaiacpp confirmation {confirm_id}"
+                        );
+                        return;
+                    }
+                    self.emit(GAIACPP_EVENT, value);
+                    self.emit_approval_resolved(&confirm_id, "allow", "auto");
+                    return;
+                }
                 let inserted = {
                     let mut inner = self.inner.lock().await;
                     if inner.generation != generation {
@@ -1042,6 +1079,53 @@ impl GaiaCppRuntime {
         self.emit_approval_resolved(confirm_id, decision, "user");
         Ok(json!({ "ok": true, "confirm_id": confirm_id, "decision": decision }))
     }
+
+    /// 切换到自动审批时，把已经在等待的审批按自动模式立即允许。
+    /// 仅当当前配置确实为 auto 时生效，避免误放行手动模式下的待审批操作。
+    pub async fn approve_pending_automatically(&self) -> usize {
+        if !self.cfg.read().await.gaiacpp.is_auto_approval() {
+            return 0;
+        }
+        let (ids, sender) = {
+            let mut inner = self.inner.lock().await;
+            if inner.pending_approvals.is_empty() {
+                return 0;
+            }
+            let mut ids: Vec<String> = inner.pending_approvals.keys().cloned().collect();
+            ids.sort();
+            let sender = inner.stdin_tx.clone();
+            for id in &ids {
+                inner.pending_approvals.remove(id);
+            }
+            (ids, sender)
+        };
+        let Some(sender) = sender else {
+            for id in &ids {
+                self.emit_approval_resolved(id, "timeout", "process_exit");
+            }
+            return 0;
+        };
+        let mut allowed = 0;
+        for id in &ids {
+            if sender.send(tool_decision_line(id, "allow")).await.is_ok() {
+                self.emit_approval_resolved(id, "allow", "auto");
+                allowed += 1;
+            } else {
+                self.emit_approval_resolved(id, "timeout", "process_exit");
+            }
+        }
+        allowed
+    }
+}
+
+fn tool_decision_line(confirm_id: &str, decision: &str) -> String {
+    json!({
+        "gaia_control": "tool_decision",
+        "decision": decision,
+        "confirm_id": confirm_id,
+    })
+    .to_string()
+        + "\n"
 }
 
 fn str_field(value: &Value, key: &str) -> String {
@@ -1095,16 +1179,18 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
 fn build_args(
     cfg: &GaiaCppConfig,
     workspace: &Path,
+    scratch: &Path,
     env_name: &str,
 ) -> Result<Vec<String>, String> {
     let base_url = normalize_base_url(&cfg.effective_base_url())?;
     let model = cfg.effective_model();
-    build_args_resolved(cfg, workspace, env_name, &base_url, &model)
+    build_args_resolved(cfg, workspace, scratch, env_name, &base_url, &model)
 }
 
 fn build_args_resolved(
     cfg: &GaiaCppConfig,
     workspace: &Path,
+    scratch: &Path,
     env_name: &str,
     base_url: &str,
     model: &str,
@@ -1140,6 +1226,8 @@ fn build_args_resolved(
         cfg.ctx_size.to_string(),
         "--max-tokens".to_string(),
         cfg.max_tokens.to_string(),
+        "--allow-dir".to_string(),
+        scratch.to_string_lossy().into_owned(),
     ];
     if !effort.is_empty() {
         args.push("--effort".to_string());
@@ -1699,6 +1787,8 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 const scenario = fs.readFileSync(path.join(dir, "scenario.txt"), "utf8").trim();
 const argv = process.argv.slice(2);
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const allowDirIndex = argv.indexOf("--allow-dir");
+const allowDir = allowDirIndex >= 0 ? argv[allowDirIndex + 1] ?? "" : "";
 
 if (argv.includes("--version")) {
   if (scenario === "bad_version") { console.log("gaiacpp 9.9.9"); process.exit(0); }
@@ -1722,6 +1812,10 @@ if (scenario === "no_ready") {
     model_display: "DeepSeek Flash",
     agent_version: "0.28.0",
     skills: [],
+    allow_dir: allowDir,
+    temp_env: process.env.TEMP ?? "",
+    tmp_env: process.env.TMP ?? "",
+    tmpdir_env: process.env.TMPDIR ?? "",
   });
 }
 
@@ -1878,7 +1972,13 @@ rl.on("close", () => {
     fn build_args_matches_protocol_and_requires_v1_base_url() {
         let mut cfg = GaiaCppConfig::default();
         cfg.effort = "high".into();
-        let args = build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").unwrap();
+        let args = build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "DEEPSEEK_API_KEY",
+        )
+        .unwrap();
         assert_eq!(args[0], "--stdio");
         assert!(args.windows(2).any(|w| w == ["--cwd", "C:\\work"]));
         assert!(args
@@ -1894,18 +1994,38 @@ rl.on("close", () => {
         assert!(args.windows(2).any(|w| w == ["--ctx-size", "131072"]));
         assert!(args.windows(2).any(|w| w == ["--max-tokens", "8192"]));
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--allow-dir", "C:\\scratch"]));
         assert!(!args.iter().any(|a| a.contains("yolo")
             || a.contains("full-access")
             || a.contains("dangerously")));
 
         cfg.base_url = "https://api.deepseek.com".into();
-        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY")
+        assert!(build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "DEEPSEEK_API_KEY"
+        )
             .unwrap_err()
             .contains("/v1"));
         cfg.base_url = "https://api.deepseek.com/v1/".into();
-        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").is_ok());
+        assert!(build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "DEEPSEEK_API_KEY"
+        )
+        .is_ok());
         cfg.effort = "two words".into();
-        assert!(build_args(&cfg, Path::new("C:\\work"), "DEEPSEEK_API_KEY").is_err());
+        assert!(build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "DEEPSEEK_API_KEY"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1934,7 +2054,13 @@ rl.on("close", () => {
     fn build_args_opencode_go_uses_go_endpoint_and_model_preset() {
         let mut cfg = GaiaCppConfig::default();
         cfg.provider = "opencode-go".into();
-        let args = build_args(&cfg, Path::new("C:\\work"), "OPENCODE_API_KEY").unwrap();
+        let args = build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "OPENCODE_API_KEY",
+        )
+        .unwrap();
         assert!(args.windows(2).any(|w| {
             w == [
                 "--base-url",
@@ -1950,7 +2076,13 @@ rl.on("close", () => {
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
 
         cfg.model = "deepseek-v4-pro".into();
-        let args = build_args(&cfg, Path::new("C:\\work"), "OPENCODE_API_KEY").unwrap();
+        let args = build_args(
+            &cfg,
+            Path::new("C:\\work"),
+            Path::new("C:\\scratch"),
+            "OPENCODE_API_KEY",
+        )
+        .unwrap();
         assert!(args.windows(2).any(|w| w == ["-m", "deepseek-v4-pro"]));
     }
 
@@ -2061,6 +2193,7 @@ rl.on("close", () => {
     async fn fake_process_streams_tools_models_and_clear_history() {
         let (cleanup, cmd_path) = write_fake("protocol", "normal");
         let root = cleanup.0.clone();
+        let scratch = root.join("gaiacpp").join("tmp");
         let cfg = test_config(&root, &cmd_path);
         let (rt, mut rx) = GaiaCppRuntime::new_for_test(
             root,
@@ -2079,10 +2212,16 @@ rl.on("close", () => {
         assert_eq!(snap["state"], "ready");
         assert_eq!(snap["location"]["version"], "0.28.0");
         // 初始 status 也必须送到前端（模型信息等）。
-        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+        let (_, initial_status) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
             c == GAIACPP_EVENT && v["type"] == "status" && v["model_id"] == "deepseek-flash"
         })
         .await;
+        let scratch_text = scratch.display().to_string();
+        assert_eq!(initial_status["allow_dir"], scratch_text);
+        assert!(scratch.is_dir(), "gaiacpp scratch dir should exist");
+        assert_eq!(initial_status["temp_env"], scratch_text);
+        assert_eq!(initial_status["tmp_env"], scratch_text);
+        assert_eq!(initial_status["tmpdir_env"], scratch_text);
 
         rt.submit("hello", None).await.expect("submit");
         let mut saw_token = false;
@@ -2261,6 +2400,108 @@ rl.on("close", () => {
                 .len(),
             0
         );
+        rt.stop().await.expect("stop");
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn fake_process_auto_approval_and_switching_pending_approvals() {
+        let (cleanup, cmd_path) = write_fake("auto-approval", "approval");
+        let root = cleanup.0.clone();
+        let cfg = test_config(&root, &cmd_path);
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(
+            root,
+            Arc::clone(&cfg),
+            Limits {
+                startup_timeout: Duration::from_secs(5),
+                approval_timeout: Duration::from_millis(600),
+                stop_grace: Duration::from_millis(300),
+                max_line_bytes: 64 * 1024,
+            },
+            Some("test-key".into()),
+        );
+        rt.start().await.expect("start");
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "status"
+        })
+        .await;
+
+        // 自动模式：新的 needs_confirmation 由宿主立即 allow，不进入待审批表。
+        cfg.write().await.gaiacpp.approval_mode = "auto".into();
+        rt.submit("write hello", None).await.expect("submit");
+        let (_, confirm) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "needs_confirmation"
+        })
+        .await;
+        let confirm_id = confirm["confirm_id"].as_str().unwrap().to_string();
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT
+                && v["type"] == "approval_resolved"
+                && v["confirm_id"] == confirm_id.as_str()
+                && v["decision"] == "allow"
+                && v["reason"] == "auto"
+        })
+        .await;
+        assert_eq!(
+            rt.snapshot().await["pendingApprovals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let mut tokens = String::new();
+        loop {
+            let (_, value) = wait_event(&mut rx, Duration::from_secs(2), |c, _| {
+                c == GAIACPP_EVENT || c == AGENT_STATE_EVENT
+            })
+            .await;
+            if value.get("type").and_then(Value::as_str) == Some("token") {
+                tokens.push_str(value["delta"].as_str().unwrap_or(""));
+            }
+            if value.get("type").and_then(Value::as_str) == Some("final") {
+                break;
+            }
+        }
+        assert!(tokens.contains("decision:allow"));
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+
+        // 手动模式下已经等待的审批，在切到 auto 后立即被自动允许。
+        cfg.write().await.gaiacpp.approval_mode = "manual".into();
+        rt.submit("manual then auto", None).await.expect("submit");
+        let (_, confirm) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "needs_confirmation"
+        })
+        .await;
+        let pending_id = confirm["confirm_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            rt.snapshot().await["pendingApprovals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        cfg.write().await.gaiacpp.approval_mode = "auto".into();
+        assert_eq!(rt.approve_pending_automatically().await, 1);
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT
+                && v["type"] == "approval_resolved"
+                && v["confirm_id"] == pending_id.as_str()
+                && v["decision"] == "allow"
+                && v["reason"] == "auto"
+        })
+        .await;
+        assert_eq!(
+            rt.snapshot().await["pendingApprovals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "final"
+        })
+        .await;
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
         rt.stop().await.expect("stop");
         drop(cleanup);
     }

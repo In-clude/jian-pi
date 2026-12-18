@@ -57,6 +57,21 @@ const releaseInstaller = join(releaseDir, installers[0]);
 copyFileSync(standalone, releaseExe);
 copyFileSync(installer, releaseInstaller);
 
+// 每次重建都会产生新文件；若文件被再次传递或下载，Windows 可能重新写入
+// Zone.Identifier 并弹出“来自 Internet 的文件”警告。本地构建的产物主动解除锁定。
+const psQuote = (value) => `'${value.replace(/'/g, "''")}'`;
+const unblockPaths = [standalone, installer, releaseExe, releaseInstaller]
+  .map(psQuote)
+  .join(",");
+run("powershell.exe", [
+  "-NoProfile",
+  "-NonInteractive",
+  "-ExecutionPolicy",
+  "Bypass",
+  "-Command",
+  `Unblock-File -LiteralPath ${unblockPaths} -ErrorAction Stop`,
+]);
+
 const mib = (file) => (statSync(file).size / 1024 / 1024).toFixed(2);
 console.log('Signed release artifacts are ready:');
 console.log(`  ${releaseExe} (${mib(releaseExe)} MiB)`);

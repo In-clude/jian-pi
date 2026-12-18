@@ -8,15 +8,18 @@ import {
 } from "./commands/registry";
 import { parseSlashCommand, tokenizeArgs } from "./commands/parse";
 import {
+  applyApprovalMode,
   initAgent,
   disposeAgent,
   submitUserText,
   loadDynamicCommands,
   respondApproval,
   restartCore,
+  setApprovalMode,
 } from "./agent";
 import {
   activeCore,
+  approvalMode,
   appendSystem,
   clearMessages,
   dynamicCommands,
@@ -411,6 +414,29 @@ export function App() {
         );
         return;
       }
+      case "approval": {
+        if (activeCore.value !== "gaiacpp") {
+          appendSystem("当前是 Pi 内核；/approval 仅用于 gaiacpp 审批。", "审批");
+          return;
+        }
+        const modeArg = args.trim().toLowerCase();
+        if (!modeArg || modeArg === "status") {
+          appendSystem(
+            `当前审批模式：${approvalMode.value === "auto" ? "自动（auto）" : "手动（manual）"}\n` +
+              "  manual — 每次文件读写、bash 等操作都弹出审批卡片等待确认（默认）\n" +
+              "  auto — 宿主自动允许 gaiacpp 的审批请求，工具仍受 workspace 与专用临时目录约束\n" +
+              "用法：/approval manual|auto，也可点击标题栏的审批模式标签切换。",
+            "审批",
+          );
+          return;
+        }
+        if (modeArg !== "manual" && modeArg !== "auto") {
+          appendSystem("用法：/approval manual|auto", "审批");
+          return;
+        }
+        await setApprovalMode(modeArg);
+        return;
+      }
       case "set": {
         const parts = tokenizeArgs(args);
         const path = parts[0];
@@ -452,6 +478,7 @@ export function App() {
         }
         cursor[last] = value;
         await call("config_set", { config: cfg });
+        if (path === "gaiacpp.approvalMode") applyApprovalMode(value);
         if (path === "core") {
           appendSystem(
             `已设置 core = ${JSON.stringify(value)}。执行 /reload 后切换到新内核并隔离旧会话。`,

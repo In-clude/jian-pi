@@ -35,6 +35,8 @@ pub struct GaiaCppConfig {
     pub max_tokens: u32,
     /// 默认 high；显式清空时不传 `--effort`；修改后需重启内核。
     pub effort: String,
+    /// "manual"（默认，逐次审批）或 "auto"（宿主自动允许 gaiacpp 的审批请求）。
+    pub approval_mode: String,
 }
 
 impl Default for GaiaCppConfig {
@@ -49,6 +51,7 @@ impl Default for GaiaCppConfig {
             ctx_size: 131072,
             max_tokens: 8192,
             effort: "high".into(),
+            approval_mode: "manual".into(),
         }
     }
 }
@@ -71,6 +74,18 @@ pub fn provider_preset(provider: &str) -> Option<(&'static str, &'static str)> {
 }
 
 impl GaiaCppConfig {
+    pub fn is_auto_approval(&self) -> bool {
+        self.approval_mode.trim().eq_ignore_ascii_case("auto")
+    }
+
+    pub fn normalize_approval_mode(&mut self) {
+        self.approval_mode = if self.is_auto_approval() {
+            "auto".into()
+        } else {
+            "manual".into()
+        };
+    }
+
     /// 返回 (`--api-key-env` 使用的环境变量名, Windows 凭据管理器里的 secret 名)。
     pub fn key_env(&self) -> Result<(&'static str, &'static str), String> {
         match self.provider.trim().to_ascii_lowercase().as_str() {
@@ -342,6 +357,7 @@ pub fn load(root: &Path) -> AppConfig {
                     cfg.gaiacpp.effort = "high".into();
                 }
             }
+            cfg.gaiacpp.normalize_approval_mode();
             if cfg.core.trim() != "pi" && cfg.core.trim() != "gaiacpp" {
                 tracing::warn!(
                     "unknown core {:?} in config; falling back to gaiacpp",
@@ -521,6 +537,23 @@ mod tests {
         .expect("write v3 config");
         let loaded_v3 = load(&dir.0);
         assert_eq!(loaded_v3.gaiacpp.effort, "");
+    }
+
+    #[test]
+    fn approval_mode_defaults_to_manual_and_accepts_only_auto() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.gaiacpp.approval_mode, "manual");
+        assert!(!cfg.gaiacpp.is_auto_approval());
+
+        let parsed: AppConfig =
+            serde_json::from_str(r#"{"gaiacpp":{"approvalMode":"auto"}}"#).expect("parse auto mode");
+        assert!(parsed.gaiacpp.is_auto_approval());
+
+        let mut unknown = GaiaCppConfig::default();
+        unknown.approval_mode = "unexpected".into();
+        assert!(!unknown.is_auto_approval());
+        unknown.normalize_approval_mode();
+        assert_eq!(unknown.approval_mode, "manual");
     }
 
     #[test]

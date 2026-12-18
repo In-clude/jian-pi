@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import type { ChatMessage, CoreName, OrbState, RuntimeState } from "./types";
+import type { ApprovalMode, ChatMessage, CoreName, OrbState, RuntimeState } from "./types";
 
 let seq = 0;
 
@@ -22,6 +22,7 @@ export const voiceName = signal<"stella" | "tide">("stella");
 export const voiceListening = signal(false);
 export const voiceSpeaking = signal(false);
 export const voiceBusy = signal(false);
+export const approvalMode = signal<ApprovalMode>("manual");
 export interface Dictation {
   text: string;
   seq: number;

@@ -83,13 +83,18 @@ impl Runtime {
     pub async fn replace_config(&self, cfg: AppConfig) -> Result<(), String> {
         let mut cfg = cfg;
         cfg.normalize_core()?;
+        cfg.gaiacpp.normalize_approval_mode();
         let old_core = self.config().await.core;
+        let auto_approval = cfg.gaiacpp.is_auto_approval();
         config::save(&self.root, &cfg)?;
         *self.cfg.write().await = cfg;
         if old_core != self.config().await.core {
             // 两种内核不能同时存活；切换配置后停掉旧进程，由 /reload 或重启启动新内核。
             self.stop_pi_internal().await;
             let _ = self.gaiacpp.stop().await;
+        }
+        if auto_approval {
+            self.gaiacpp.approve_pending_automatically().await;
         }
         Ok(())
     }
@@ -587,6 +592,17 @@ impl Runtime {
             return Err("当前内核是 Pi，不支持 gaiacpp 审批回执".into());
         }
         self.gaiacpp.decide(confirm_id, decision).await
+    }
+
+    pub async fn set_approval_mode(&self, mode: &str) -> Result<Value, String> {
+        let mode = mode.trim().to_ascii_lowercase();
+        if mode != "manual" && mode != "auto" {
+            return Err("无效的审批模式：只能是 manual 或 auto".into());
+        }
+        let mut cfg = self.config().await;
+        cfg.gaiacpp.approval_mode = mode.clone();
+        self.replace_config(cfg).await?;
+        Ok(json!({ "mode": mode }))
     }
 
     pub async fn gaiacpp_set_provider(

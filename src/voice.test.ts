@@ -7,7 +7,17 @@ vi.mock("./ipc", () => ({
 }));
 
 import { messages, orbState, refreshOrb, setOrb, voiceListening, voiceSpeaking } from "./store";
-import { applyVoiceConfig, encodeWav, lastAssistantSpeechText, resampleLinear, speakableText } from "./voice";
+import {
+  applyVoiceConfig,
+  encodeWav,
+  lastAssistantSpeechText,
+  NO_SPEECH_STOP_MS,
+  resampleLinear,
+  rmsLevel,
+  SilenceDetector,
+  SILENCE_STOP_MS,
+  speakableText,
+} from "./voice";
 
 function reset(): void {
   messages.value = [];
@@ -67,6 +77,52 @@ describe("wav encoding", () => {
     expect(out[0]).toBeCloseTo(0);
     expect(out[1]).toBeCloseTo(3);
     expect(out[2]).toBeCloseTo(6);
+  });
+});
+
+describe("silence auto stop", () => {
+  const chunkMs = 100;
+
+  it("computes RMS and ignores empty buffers", () => {
+    expect(rmsLevel(new Float32Array(0))).toBe(0);
+    expect(rmsLevel(new Float32Array([1, -1, 1, -1]))).toBeCloseTo(1);
+    expect(rmsLevel(new Float32Array([0.05, 0.05]))).toBeCloseTo(0.05);
+  });
+
+  it("does not stop on silence before any speech, but stops with no speech at all", () => {
+    const detector = new SilenceDetector();
+    for (let i = 0; i < 30; i += 1) {
+      expect(detector.feed(0.001, chunkMs)).toBe(false);
+    }
+    for (let elapsed = 3000; elapsed + chunkMs < NO_SPEECH_STOP_MS; elapsed += chunkMs) {
+      expect(detector.feed(0.001, chunkMs)).toBe(false);
+    }
+    expect(detector.feed(0.001, chunkMs)).toBe(true);
+    expect(detector.feed(0.2, chunkMs)).toBe(true);
+  });
+
+  it("auto stops only after sustained silence following speech", () => {
+    const detector = new SilenceDetector();
+    expect(detector.feed(0.05, chunkMs)).toBe(false);
+    expect(detector.feed(0.05, chunkMs)).toBe(false);
+    let stoppedAt = -1;
+    for (let elapsed = chunkMs; elapsed <= SILENCE_STOP_MS; elapsed += chunkMs) {
+      if (detector.feed(0.001, chunkMs)) {
+        stoppedAt = elapsed;
+        break;
+      }
+    }
+    expect(stoppedAt).toBe(SILENCE_STOP_MS);
+  });
+
+  it("resets the silence timer when speech resumes", () => {
+    const detector = new SilenceDetector();
+    expect(detector.feed(0.05, chunkMs)).toBe(false);
+    expect(detector.feed(0.05, chunkMs)).toBe(false);
+    for (let i = 0; i < 10; i += 1) expect(detector.feed(0.001, chunkMs)).toBe(false);
+    expect(detector.feed(0.05, chunkMs)).toBe(false);
+    for (let i = 0; i < 14; i += 1) expect(detector.feed(0.001, chunkMs)).toBe(false);
+    expect(detector.feed(0.001, chunkMs)).toBe(true);
   });
 });
 

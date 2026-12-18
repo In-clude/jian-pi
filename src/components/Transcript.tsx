@@ -120,7 +120,7 @@ function riskLabel(risk: string | undefined): string {
 function approvalResolvedLabel(block: ApprovalBlock): string {
   switch (block.state) {
     case "allow":
-      return "已允许一次";
+      return block.reason === "auto" ? "已自动允许（自动模式）" : "已允许一次";
     case "always":
       return "本次会话始终允许";
     case "deny":
@@ -144,7 +144,9 @@ function ApprovalView({
   return (
     <div class={`approval state-${block.state}`} role="group" aria-label="操作审批">
       <div class="approval-head">
-        <span class="approval-title">需要确认 · {block.action}</span>
+        <span class="approval-title">
+          {block.reason === "auto" ? "自动允许" : "需要确认"} · {block.action}
+        </span>
         {block.risk && <span class="approval-risk">{riskLabel(block.risk)}</span>}
       </div>
       <div class="approval-summary">{block.summary || "（无摘要）"}</div>

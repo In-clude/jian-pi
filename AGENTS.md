@@ -30,7 +30,7 @@
 6. **不要在 release 构建开启 WebView2 远程调试端口**。只允许 `#[cfg(debug_assertions)]`。
 7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
 8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
-9. **gaiacpp 默认不启用无审批执行**：不默认传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`；`needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）。
+9. **gaiacpp 默认手动审批，自动模式由用户显式开启**：`gaiacpp.approvalMode` 默认 `manual`；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。`manual` 模式下 `needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）；用户通过 `/approval auto` 或标题栏审批标签显式切到 `auto` 后，宿主自动回执 `allow` 并记录 `approval_resolved(reason=auto)`，切回 `manual` 立即恢复逐次审批。
 10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，首版只恢复前端持久化的显示历史；gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
 
 ## 3. 技术栈与目录
@@ -143,15 +143,15 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 ### gaiacpp `--stdio`
 
-- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（显式清空则不传）。`baseUrl` 必须以 `/v1` 结尾
-- 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
+- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（显式清空则不传）。`baseUrl` 必须以 `/v1` 结尾；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`，并把 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`（启动前自动创建，配合 `--allow-dir` 让 bash/脚本可写临时目录）；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
 - 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.0 二进制在首次使用时从主程序解压到托管路径，不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
 - stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
 - provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
 - stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
-- 审批：宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批
+- 审批：`gaiacpp.approvalMode` 默认 `manual`，宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批。`/approval auto`（或标题栏审批标签）把模式写回配置并立即自动允许当前待审批项，之后新的 `needs_confirmation` 直接回执 `allow`、发 `approval_resolved(reason=auto)`；`/approval manual` 切回逐次审批。`/approval` 属于 gaiacpp 开放命令，Pi 下说明仅 gaiacpp 可用
 - 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
-- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/approval`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
 - 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
 
 ### 语音（Phase 2，宿主侧能力，两种内核通用）
@@ -159,7 +159,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - 只走 DeepSeek 在线接口：`POST https://api.deepseek.com/v1/tools/asr`（multipart `file`，16-bit PCM WAV 或 Ogg Opus，≤8 MiB / 120 秒，返回 `{text,durationMs}`）与 `POST /v1/tools/tts`（JSON `{text,voice_id:"stella"|"tide",format:"wav",filter_markdown:true}`，≤10000 字符，返回 WAV）；不得回退本地/系统 TTS
 - Key 复用 `provider/deepseek`（或环境变量 `DEEPSEEK_API_KEY`），不写入配置/日志；`reqwest` 未启用 `json`/`multipart` feature，JSON 手写序列化、multipart 手拼 boundary
 - 配置 `voice: {enabled:false, autoSpeak:true, voice:"stella", baseUrl:"https://api.deepseek.com"}`；命令 `/voice [on|off|auto on|off|voice stella|tide|test|say <text>]`，`/voice test` 做在线 TTS → ASR 往返探针
-- 前端录音：Web Audio `getUserMedia` + `ScriptProcessorNode`，线性重采样到 16 kHz 单声道并编码 16-bit PCM WAV；识别结果只填入输入框，不自动发送
+- 前端录音：Web Audio `getUserMedia` + `ScriptProcessorNode`，线性重采样到 16 kHz 单声道并编码 16-bit PCM WAV；识别结果只填入输入框，不自动发送。`SilenceDetector` 在检测到说话（RMS ≥ 0.015 累计约 120ms）后，持续安静（RMS < 0.008）约 1.5 秒自动触发停止；8 秒未检测到说话也会停止，120 秒上限保留，点击按键可提前结束
 - TTS 播放：`voice_tts` 返回 `tauri::ipc::Response` 原始字节（JS 收到 `ArrayBuffer`），用 `HTMLAudioElement` + blob URL 播放；停止/结束时清理 URL 与回调
 - 自动朗读：gaiacpp `final` 与 Pi `agent_settled`（`aborted` 跳过）后触发；只读助手 `text` 块，独立 `---` 行截断，跳过思考、斜杠命令输出、空 final 和 `请求失败` 文本；用户提交新消息时先停止朗读
 - 圆球四态优先级：`listening > speaking > thinking > idle`；所有 orb 写入走 `store.ts` 的 `setOrb` / `refreshOrb`，内核事件不得覆盖录音/朗读状态

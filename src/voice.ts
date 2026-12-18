@@ -15,6 +15,65 @@ import type { TextBlock } from "./types";
 
 export const MAX_RECORD_SECONDS = 120;
 export const TARGET_SAMPLE_RATE = 16000;
+export const NO_SPEECH_STOP_MS = 8000;
+export const SPEECH_START_MS = 120;
+export const SILENCE_STOP_MS = 1500;
+export const SPEECH_RMS_THRESHOLD = 0.015;
+export const SILENCE_RMS_THRESHOLD = 0.008;
+
+export function rmsLevel(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const value = samples[i] ?? 0;
+    sum += value * value;
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * 语音输入自动收尾：先确认检测到语音，再在持续安静后触发停止；
+ * 一开始就没说话时也有独立的等待上限，避免一直占用麦克风。
+ */
+export class SilenceDetector {
+  private heardSpeech = false;
+  private speechMs = 0;
+  private quietMs = 0;
+  private elapsedMs = 0;
+  private triggered = false;
+
+  feed(rms: number, durationMs: number): boolean {
+    if (this.triggered) return true;
+    const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+    const level = Number.isFinite(rms) ? Math.max(0, rms) : 0;
+    this.elapsedMs += duration;
+    if (!this.heardSpeech) {
+      if (level >= SPEECH_RMS_THRESHOLD) {
+        this.speechMs += duration;
+      } else {
+        this.speechMs = Math.max(0, this.speechMs - duration * 0.5);
+      }
+      if (this.speechMs >= SPEECH_START_MS) {
+        this.heardSpeech = true;
+        this.quietMs = 0;
+      } else if (this.elapsedMs >= NO_SPEECH_STOP_MS) {
+        this.triggered = true;
+        return true;
+      }
+      return false;
+    }
+    if (level < SILENCE_RMS_THRESHOLD) {
+      this.quietMs += duration;
+    } else {
+      this.quietMs = 0;
+    }
+    if (this.quietMs >= SILENCE_STOP_MS) {
+      this.triggered = true;
+      return true;
+    }
+    return false;
+  }
+}
 
 /** 只朗读正文：跳过思考块（调用方只取 text 块），在独立 `---` 行处截断。 */
 export function speakableText(text: string): string {
@@ -119,7 +178,12 @@ export async function startRecording(onAutoStop: () => void): Promise<void> {
     throw new Error("当前环境不支持麦克风录音");
   }
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
   });
   const win = window as unknown as {
     AudioContext?: typeof AudioContext;
@@ -145,16 +209,23 @@ export async function startRecording(onAutoStop: () => void): Promise<void> {
     sampleRate: ctx.sampleRate,
     timer: null,
   };
+  const detector = new SilenceDetector();
+  let autoStopRequested = false;
+  const requestAutoStop = () => {
+    if (autoStopRequested) return;
+    autoStopRequested = true;
+    onAutoStop();
+  };
   processor.onaudioprocess = (event) => {
     const data = event.inputBuffer.getChannelData(0);
     rec.chunks.push(new Float32Array(data));
+    const durationMs = (data.length / rec.sampleRate) * 1000;
+    if (detector.feed(rmsLevel(data), durationMs)) requestAutoStop();
   };
   source.connect(processor);
   processor.connect(sink);
   sink.connect(ctx.destination);
-  rec.timer = setTimeout(() => {
-    onAutoStop();
-  }, MAX_RECORD_SECONDS * 1000);
+  rec.timer = setTimeout(requestAutoStop, MAX_RECORD_SECONDS * 1000);
   activeRecorder = rec;
 }
 

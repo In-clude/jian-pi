@@ -129,6 +129,11 @@ pub async fn agent_tool_decision(
 }
 
 #[tauri::command]
+pub async fn agent_set_approval_mode(rt: Rt<'_>, mode: String) -> Result<Value, String> {
+    rt.set_approval_mode(&mode).await
+}
+
+#[tauri::command]
 pub async fn agent_gaiacpp_set_provider(
     rt: Rt<'_>,
     provider: String,
@@ -275,7 +280,7 @@ pub async fn ui_set_scale(app: AppHandle, dpr: f64) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         #[cfg(windows)]
         if let Ok(hwnd) = win.hwnd() {
-            let w = (420.0 * dpr).round() as u32 + 13;
+            let w = (500.0 * dpr).round() as u32 + 13;
             let h = (620.0 * dpr).round() as u32 + 8;
             unsafe { crate::win_api::set_outer_size(hwnd.0 as isize, w, h) };
         }

@@ -6,18 +6,19 @@ vi.mock("./ipc", () => ({
   on: vi.fn(async () => () => undefined),
 }));
 
-import { handleGaiaEvent, handleRuntimeState } from "./agent";
+import { applyApprovalMode, handleGaiaEvent, handleRuntimeState } from "./agent";
 import {
   commandSupportedByCore,
   findCommand,
   GAIACPP_COMMANDS,
   unsupportedCoreMessage,
 } from "./commands/registry";
-import { activeCore, messages, orbState } from "./store";
+import { activeCore, approvalMode, messages, orbState } from "./store";
 import type { ApprovalBlock, TextBlock, ToolBlock } from "./types";
 
 function reset(): void {
   activeCore.value = "pi";
+  approvalMode.value = "manual";
   messages.value = [];
   handleRuntimeState("stopped", "");
   orbState.value = "idle";
@@ -175,6 +176,18 @@ describe("gaiacpp approvals", () => {
       handleGaiaEvent({ type: "approval_resolved", confirm_id: id, decision, reason: "test" });
       expect(approvals().find((b) => b.id === id)?.state).toBe(expected);
     }
+
+    handleGaiaEvent({
+      type: "needs_confirmation",
+      action: "bash_execute",
+      summary: "run in auto mode",
+      confirm_id: "c-auto",
+    });
+    handleGaiaEvent({ type: "approval_resolved", confirm_id: "c-auto", decision: "allow", reason: "auto" });
+    expect(approvals().find((b) => b.id === "c-auto")).toMatchObject({
+      state: "allow",
+      reason: "auto",
+    });
   });
 
   it("resolves pending approvals and running tools when final or runtime failure arrives", () => {
@@ -210,6 +223,15 @@ describe("gaiacpp approvals", () => {
   });
 });
 
+describe("approval mode", () => {
+  it("normalizes stored config and defaults to manual", () => {
+    expect(applyApprovalMode("auto")).toBe("auto");
+    expect(approvalMode.value).toBe("auto");
+    expect(applyApprovalMode("unexpected")).toBe("manual");
+    expect(applyApprovalMode(undefined)).toBe("manual");
+  });
+});
+
 describe("gaiacpp command gating", () => {
   it("only opens the Phase 1.5 command set and explicitly rejects the rest", () => {
     for (const name of [
@@ -225,6 +247,7 @@ describe("gaiacpp command gating", () => {
       "doctor",
       "provider",
       "voice",
+      "approval",
     ]) {
       expect(GAIACPP_COMMANDS).toContain(name);
       expect(commandSupportedByCore(name, "gaiacpp")).toBe(true);

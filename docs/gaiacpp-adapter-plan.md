@@ -82,7 +82,8 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
   （必须以 `/v1` 结尾，否则会被改写成 `/api/v1`）、`--api-key-env`、`--ctx-size`、
   `--native-tools always`（`auto` 对未知的 DeepSeek 模型会退回文本 JSON 工具协议）；
   设 `GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768` 和独立的 `GAIA_HOME`；
-  不默认使用 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。
+  不默认使用 `--full-access` / `--yolo` / `--dangerously-skip-permissions`；
+  用 `--allow-dir <root>/gaiacpp/tmp` 并重定向 `TEMP` / `TMP` / `TMPDIR` 给 bash/脚本提供专用临时目录。
 - `gaiacpp` 路径与版本可配置并校验；安装包体积和分发方式（随包 / 首个托管二进制）在实现阶段
   根据实测决定。`GAIA_HOME` 指到简 Pi 数据目录下的独立子目录，避免污染用户已有的 `~/.gaia`。
 - 复用并改造 [runtime.rs](../src-tauri/src/runtime.rs) 的进程监督和 JSONL 行长限制；协议从
@@ -101,8 +102,9 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
 | 轮次结束 | `final` / `error`（同时清掉流式状态） |
 | 切换模型 | query `"/model <id>"`；`"/model"` 列举（需实测模型 id） |
 
-`needs_confirmation` 必须渲染成真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许）；
-不能让审批请求悬空等 15 分钟，也不能自动同意。恢复会话首版只恢复前端自己持久化的历史；
+`needs_confirmation` 在默认 `manual` 模式下必须渲染成真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许）；
+不能让审批请求悬空等 15 分钟，也不能自动同意。用户显式通过 `/approval auto` 切到 `auto` 后，宿主会自动回执 `allow` 并记录 `approval_resolved(reason=auto)`；仍不接受不安全的启动参数。
+恢复会话首版只恢复前端自己持久化的历史；
 不要沿用 Pi 的 `get_messages` 路径。
 
 ### 4. 命令与配置
@@ -128,7 +130,7 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
 
 - 不改 gaiacpp 上游源码，不做 Lemonade 模型管理、语音、浏览器、自我改进。
 - 不删除 Pi RPC 路径，不自动把旧会话迁移到 gaiacpp。
-- 不在默认路径启用无审批执行；不把 `--dangerously-skip-permissions` 暴露成普通按钮。
+- 不在默认路径启用无审批执行；不把 `--dangerously-skip-permissions` / `--full-access` / `--yolo` 暴露成启动参数或普通按钮；自动审批必须由用户显式切换 `/approval auto` 或标题栏审批标签开启。
 
 ## 停止条件
 

@@ -184,7 +184,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("JianPi")
-            .inner_size(420.0, 620.0)
+            .inner_size(500.0, 620.0)
             .min_inner_size(320.0, 360.0)
             .resizable(true)
             .decorations(false)
@@ -255,6 +255,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_bash,
             commands::agent_ui_send,
             commands::agent_tool_decision,
+            commands::agent_set_approval_mode,
             commands::agent_gaiacpp_set_provider,
             commands::agent_compact,
             commands::voice_status,

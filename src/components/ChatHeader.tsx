@@ -1,5 +1,13 @@
-import { runtimeDetail, runtimeState, trayAvailable, trayDetail } from "../store";
+import {
+  activeCore,
+  approvalMode,
+  runtimeDetail,
+  runtimeState,
+  trayAvailable,
+  trayDetail,
+} from "../store";
 import { call } from "../ipc";
+import { setApprovalMode } from "../agent";
 import type { OrbState } from "../types";
 import { Orb } from "./Orb";
 
@@ -30,6 +38,23 @@ export function ChatHeader({ orb }: { orb: OrbState }) {
           </span>
         </div>
       </div>
+      {activeCore.value === "gaiacpp" && (
+        <button
+          type="button"
+          class={`approval-mode-btn ${approvalMode.value}`}
+          title={
+            approvalMode.value === "auto"
+              ? "当前自动审批，点击切换到手动确认"
+              : "当前手动审批，点击切换到自动允许"
+          }
+          aria-label="切换审批模式"
+          onClick={() => {
+            void setApprovalMode(approvalMode.value === "auto" ? "manual" : "auto");
+          }}
+        >
+          审批：{approvalMode.value === "auto" ? "自动" : "手动"}
+        </button>
+      )}
       <button
         class="icon-btn"
         type="button"

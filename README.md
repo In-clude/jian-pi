@@ -12,10 +12,10 @@
 - 圆球状态组件、思考折叠组件、工具卡片
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
-- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、中止、模型切换、`/new`、前端历史显示恢复
+- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、前端历史显示恢复
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
-- Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
-- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
+- Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒；检测到说话后静音约 1.5 秒自动停止，8 秒未检测到语音也会停止，点击按键可提前结束）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
+- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/approval`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
 - 测试：35 个前端单元测试通过；24 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试）；`cargo check` / `cargo build` 通过
@@ -64,7 +64,7 @@ npm run tauri dev
   - `/voice voice stella|tide`：TTS 音色（stella 女声默认，tide 男声）
   - `/voice test`：DeepSeek 在线 TTS → ASR 往返探针（会产生极少量费用）
   - `/voice say <文本>`：用 DeepSeek TTS 朗读一段文字
-  - 语音 Key 复用 `/key deepseek`（`provider/deepseek`）；录音在麦克风按钮点击开始/结束，识别结果填入输入框，不自动发送
+  - 语音 Key 复用 `/key deepseek`（`provider/deepseek`）；点击麦克风按钮开始录音，说完后安静约 1.5 秒自动停止并识别（点击按键可提前结束；8 秒没有说话也会停止），识别结果填入输入框，不自动发送
 
 ## 内核 gaiacpp（默认）
 
@@ -82,7 +82,8 @@ npm run tauri dev
     "workspace": "",
     "ctxSize": 131072,
     "maxTokens": 8192,
-    "effort": "high"
+    "effort": "high",
+    "approvalMode": "manual"
   },
   "voice": {
     "enabled": false,
@@ -94,7 +95,8 @@ npm run tauri dev
 ```
 
 - 二进制优先级：`gaiacpp.binary` → 环境变量 `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<数据目录>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → `PATH`；启动前用 `--version` 校验 `managedVersion`
-- 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N>`（默认追加 `--effort high`；把 `effort` 设为空字符串则不传）；不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`（默认追加 `--effort high`；把 `effort` 设为空字符串则不传）；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`，工具仍受 workspace 与专用临时目录约束。gaiacpp 子进程的 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`，bash/脚本可正常使用临时目录
+- 审批模式：`gaiacpp.approvalMode` 默认 `manual`，每次 `needs_confirmation` 都显示审批卡片；用 `/approval auto` 或点击标题栏“审批：手动”切换为 `auto` 后，宿主自动回执 `allow` 并在对话中记录“已自动允许（自动模式）”，尚未处理的审批也会立即自动允许。`/approval manual` 或再次点击标题栏标签即可切回逐次手动确认；自动模式不需要重启内核
 - 密钥仍存 Windows 凭据管理器：先用 `/key deepseek` 设置（或设置环境变量 `DEEPSEEK_API_KEY`），只注入子进程环境；`GAIA_HOME` 固定在 `<数据目录>/gaiacpp/home`，不读写 `~/.gaia`
 - `baseUrl` 必须以 `/v1` 结尾；`effort` 默认 `high`，通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
 - gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
@@ -126,8 +128,8 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`（27.96 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.53 MiB）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`（28.25 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.59 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
 
 ## 代码签名
