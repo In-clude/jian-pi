@@ -13,12 +13,13 @@
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
 - gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、前端历史显示恢复、思考词数进度（`status.phase="reasoning"` 的 `words` 显示为“思考中… N 词”，回答开始时移除；`words` 按空白分词，gaiacpp 不提供思考正文）
+- gaiacpp `web_search`：宿主在 `127.66.66.66` 上启动本地搜索桥，再通过 `GAIA_WEB_SEARCH_URL` / `GAIA_WEB_ALLOWED_HOSTS` 接入（gaiacpp 在连接失败时不会回退到 Tavily/Brave/SearXNG）。检测到 HTTP(S) 代理时，经代理优先转发 DuckDuckGo HTML，失败再经代理查 Bing；没有代理时直连 Bing，并把结果生成 gaiacpp 认识的 DuckDuckGo HTML
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒；检测到说话后静音约 1.5 秒自动停止，8 秒未检测到语音也会停止，点击按键可提前结束）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/approval`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：44 个前端单元测试通过；24 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试）；`cargo check` / `cargo build` 通过
+- 测试：44 个前端单元测试通过；38 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 11 个 `web_search` 搜索桥测试）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 
@@ -100,6 +101,8 @@ npm run tauri dev
 - 启动参数：`--stdio --cwd <workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`（默认追加 `--effort high`；把 `effort` 设为空字符串则不传）；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`，工具仍受 workspace 与专用临时目录约束。gaiacpp 子进程的 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`，bash/脚本可正常使用临时目录
 - 审批模式：`gaiacpp.approvalMode` 默认 `manual`，每次 `needs_confirmation` 都显示审批卡片；用 `/approval auto` 或点击标题栏“审批：手动”切换为 `auto` 后，宿主自动回执 `allow` 并在对话中记录“已自动允许（自动模式）”，尚未处理的审批也会立即自动允许。`/approval manual` 或再次点击标题栏标签即可切回逐次手动确认；自动模式不需要重启内核
 - 密钥仍存 Windows 凭据管理器：先用 `/key deepseek` 设置（或设置环境变量 `DEEPSEEK_API_KEY`），只注入子进程环境；`GAIA_HOME` 固定在 `<数据目录>/gaiacpp/home`，不读写 `~/.gaia`
+- `web_search`：gaiacpp 0.28.0 默认只请求 DuckDuckGo 的 HTML 接口，而该接口在部分网络不可达，且连接失败时不会触发内置的 Tavily/Brave/SearXNG 回退。宿主会启动只监听 `127.66.66.66` 的本地搜索桥，请求 `https://cn.bing.com/search`（失败再试 `https://www.bing.com/search`）并把结果转成 gaiacpp 能解析的 DuckDuckGo HTML。子进程会收到 `GAIA_WEB_SEARCH_URL=http://127.66.66.66:<随机端口>/html/`，宿主把该地址并入 `GAIA_WEB_ALLOWED_HOSTS`（已有的值保留）。如果宿主进程环境里已经显式设置了非空的 `GAIA_WEB_SEARCH_URL`，则尊重该设置、不启动搜索桥。搜索桥随 gaiacpp 进程启停，停止/重载 gaiacpp 时自动关闭
+- `web_search` 走代理：搜索桥优先读环境变量 `JIANPI_WEBSEARCH_PROXY`（`http://127.0.0.1:7897` 或 `127.0.0.1:7897`；设为 `direct` / `off` / `none` 强制直连），其次 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（含小写），最后是 Windows“Internet 设置”的系统代理（`ProxyEnable` + `ProxyServer`，支持 `https=...;http=...` 按协议列表）。检测到代理时所有出站搜索请求只走该 HTTP(S) 代理（不直连）：先经代理请求 DuckDuckGo HTML（html / lite），内容不可用再经代理查 Bing；没有代理时仍直连 Bing。只支持 HTTP(S) 代理，不支持 SOCKS；环境变量优先于系统代理
 - `baseUrl` 必须以 `/v1` 结尾；`effort` 默认 `high`，通过配置并在重启内核（`/reload`）后生效，不支持运行中切换
 - gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/provider`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余命令会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
 - `/provider`：查看/切换 gaiacpp provider；`/provider opencode-go` 使用 `https://opencode.ai/inference/go/openai/v1` 与默认模型 `deepseek-v4.1-flash`，`/provider opencode-go deepseek-v4-pro` 可指定模型；`/model opencode-go/<id>` 等价于切 provider + 模型（会重启 gaiacpp 并重置上下文）。gaiacpp 不原生支持自定义 header，宿主为 OpenCode（Go / Zen）启动 127.0.0.1 临时代理，转发请求并注入 `x-opencode-session`，不记录 Authorization/Key
@@ -164,6 +167,7 @@ WebView 缓存都在这里），不会静默退出。
 - gaiacpp 已随主程序内置，无需另装；Pi 内核仍使用已安装的 Pi（`pi.cmd` / `pi.exe`），Pi 的自动下载运行时尚未实现。
 - gaiacpp `--stdio` 没有 steer/follow-up、持久 `get_messages` 和运行中思考切换，daemon HTTP+SSE sidecar 尚未启用；恢复显示历史不等于恢复模型上下文。
 - 语音只走 DeepSeek 在线接口（`POST /v1/tools/asr`、`POST /v1/tools/tts`），不会回退到本地/系统 TTS；单次录音上限 120 秒、8 MiB，TTS 单次上限 10000 字符；`/voice` 在 Pi 与 gaiacpp 两种内核下都可用（宿主侧能力）。
+- gaiacpp 的 `web_search` 依赖宿主本地搜索桥：没有代理时直连 Bing 的网页 HTML（不是官方搜索 API）；有代理时先经代理访问 DuckDuckGo HTML，失败再经代理查 Bing。Bing 页面结构变化时可能返回空结果/`HTTP 502`；只支持 HTTP(S) 代理，不支持 SOCKS。
 - `/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。
 - 在 DSH 的受控子进程中启动时，应用进程会被限制写入 `%LOCALAPPDATA%` 和 HKCU Run，此时会自动
   回退到 exe 同目录的 `JianPiData`；从桌面/开始菜单正常启动不需要。数据目录和 WebView 数据目录

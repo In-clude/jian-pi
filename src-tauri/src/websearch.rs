@@ -1,0 +1,1321 @@
+//! gaiacpp `web_search` 的宿主侧搜索桥。
+//!
+//! gaiacpp 0.28.0 的 web_search 只请求 DuckDuckGo 的 HTML 接口；DuckDuckGo 在部分网络
+//! 不可达，而连接失败时它不会触发内置的 Tavily / Brave / SearXNG 回退。这里在专用回环
+//! 地址上起一个 HTTP 服务，再由启动 gaiacpp 的代码通过 GAIA_WEB_SEARCH_URL /
+//! GAIA_WEB_ALLOWED_HOSTS 接上：
+//! - 检测到 HTTP(S) 代理时，优先经代理由宿主转发 DuckDuckGo HTML 响应，失败再经代理查 Bing；
+//! - 没有代理时，直连 Bing 并把结果渲染成 gaiacpp 认识的 DuckDuckGo HTML 结构。
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::gaiacpp::read_http_request;
+
+/// 用专用回环地址而不是 127.0.0.1：GAIA_WEB_ALLOWED_HOSTS 会同时放开 web_fetch 对同一
+/// 主机的访问，专用地址让其他本地服务不会被顺带暴露。
+const BRIDGE_HOST: Ipv4Addr = Ipv4Addr::new(127, 66, 66, 66);
+const BING_SEARCH_URL: &str = "https://cn.bing.com/search";
+const BING_FALLBACK_SEARCH_URL: &str = "https://www.bing.com/search";
+const DUCKDUCKGO_HTML_URL: &str = "https://html.duckduckgo.com/html/";
+const DUCKDUCKGO_LITE_URL: &str = "https://lite.duckduckgo.com/lite/";
+const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const MAX_RESULTS: usize = 10;
+
+#[derive(Clone)]
+struct Upstreams {
+    bing: Vec<String>,
+    duckduckgo: Vec<String>,
+}
+
+pub struct SearchBridge {
+    pub host: String,
+    pub base_url: String,
+    pub uses_proxy: bool,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for SearchBridge {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
+}
+
+impl SearchBridge {
+    pub async fn start() -> Result<Self, String> {
+        Self::start_with_config(
+            Upstreams {
+                bing: vec![
+                    BING_SEARCH_URL.to_string(),
+                    BING_FALLBACK_SEARCH_URL.to_string(),
+                ],
+                duckduckgo: vec![
+                    DUCKDUCKGO_HTML_URL.to_string(),
+                    DUCKDUCKGO_LITE_URL.to_string(),
+                ],
+            },
+            detect_proxy(),
+        )
+        .await
+    }
+
+    /// 测试用入口：只配置 Bing 上游，不启用代理。
+    #[cfg(test)]
+    async fn start_with(endpoints: Vec<String>) -> Result<Self, String> {
+        Self::start_with_config(
+            Upstreams {
+                bing: endpoints,
+                duckduckgo: Vec::new(),
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_config(
+        upstreams: Upstreams,
+        proxy: Option<String>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind((BRIDGE_HOST, 0))
+            .await
+            .map_err(|e| format!("无法启动 web_search 搜索桥（{BRIDGE_HOST}）：{e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("无法读取 web_search 搜索桥地址：{e}"))?
+            .port();
+        let direct = build_http_client(None)?;
+        let proxy_client = match proxy.as_deref() {
+            Some(proxy) => match build_http_client(Some(proxy)) {
+                Ok(client) => Some(client),
+                Err(e) => {
+                    tracing::warn!("web_search 代理不可用，退回直连 Bing：{e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let uses_proxy = proxy_client.is_some();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let direct = direct.clone();
+                            let proxy_client = proxy_client.clone();
+                            let upstreams = upstreams.clone();
+                            tokio::spawn(async move {
+                                handle_connection(stream, direct, proxy_client, upstreams).await;
+                            });
+                        }
+                        Err(_) => break,
+                    },
+                }
+            }
+        });
+        Ok(Self {
+            host: BRIDGE_HOST.to_string(),
+            base_url: format!("http://{BRIDGE_HOST}:{port}/html/"),
+            uses_proxy,
+            shutdown: Some(shutdown_tx),
+            task,
+        })
+    }
+}
+
+fn build_http_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(20))
+        .user_agent(BROWSER_USER_AGENT);
+    if let Some(proxy) = proxy {
+        let configured = reqwest::Proxy::all(proxy)
+            .map_err(|_| "web_search 代理地址无效或不受支持（仅支持 http:// 或 https:// 代理）".to_string())?;
+        builder = builder.proxy(configured);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("无法创建 web_search 搜索桥 HTTP 客户端：{e}"))
+}
+
+fn is_direct_proxy_setting(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "direct" | "off" | "none" | "false" | "0"
+    )
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let scheme = with_scheme.split("://").next()?.to_ascii_lowercase();
+    // reqwest 未启用 socks feature，只接受 HTTP(S) 代理。
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    Some(with_scheme)
+}
+
+/// Windows 注册表的 ProxyServer 可能是 host:port，也可以是
+/// `http=host:port;https=host:port;socks=...` 这样的按协议列表。
+fn proxy_from_server_setting(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('=') {
+        return normalize_proxy_url(raw);
+    }
+    let mut https = None;
+    let mut http = None;
+    for part in raw.split(';') {
+        let Some((scheme, address)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let address = address.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if scheme.eq_ignore_ascii_case("https") {
+            https = Some(address);
+        } else if scheme.eq_ignore_ascii_case("http") {
+            http = Some(address);
+        }
+    }
+    normalize_proxy_url(https.or(http)?)
+}
+
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    let enabled = key
+        .get_value::<u32, _>("ProxyEnable")
+        .map(|v| v != 0)
+        .or_else(|_| key.get_value::<String, _>("ProxyEnable").map(|v| v.trim() == "1"))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    proxy_from_server_setting(&server)
+}
+
+/// `JIANPI_WEBSEARCH_PROXY` 显式优先（设为 direct/off/none 可强制直连）；
+/// 其次是标准环境变量；最后是 Windows 系统代理（互联网设置里的“使用代理服务器”）。
+fn detect_proxy() -> Option<String> {
+    if let Ok(explicit) = std::env::var("JIANPI_WEBSEARCH_PROXY") {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            if is_direct_proxy_setting(explicit) {
+                return None;
+            }
+            return normalize_proxy_url(explicit);
+        }
+    }
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            let value = value.trim();
+            if value.is_empty() || is_direct_proxy_setting(value) {
+                continue;
+            }
+            if let Some(proxy) = normalize_proxy_url(value) {
+                return Some(proxy);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        return windows_system_proxy();
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 把桥的专用地址并入已有的 GAIA_WEB_ALLOWED_HOSTS，不覆盖用户自己配置的主机。
+pub fn allowed_hosts_env(existing: Option<&str>, host: &str) -> String {
+    let mut hosts: Vec<String> = existing
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        hosts.push(host.to_string());
+    }
+    hosts.join(",")
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    direct: reqwest::Client,
+    proxy_client: Option<reqwest::Client>,
+    upstreams: Upstreams,
+) {
+    let (method, target, _headers, body) = match read_http_request(&mut stream).await {
+        Ok(request) => request,
+        Err(e) => {
+            tracing::debug!("web_search bridge got a bad request: {e}");
+            let _ = write_response(&mut stream, 400, "Bad Request", "bad request").await;
+            return;
+        }
+    };
+    let query = if method.eq_ignore_ascii_case("POST") {
+        form_value(&body, "q")
+    } else {
+        query_value(&target, "q")
+    };
+    let Some(query) = query.map(|q| q.trim().to_string()).filter(|q| !q.is_empty()) else {
+        let _ = write_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "<!doctype html><meta charset=\"utf-8\"><p>Search query must not be empty.</p>",
+        )
+        .await;
+        return;
+    };
+    match search_html(&direct, proxy_client.as_ref(), &upstreams, &query).await {
+        Ok(html) => {
+            let _ = write_response(&mut stream, 200, "OK", &html).await;
+        }
+        Err(e) => {
+            tracing::warn!("web_search bridge failed: {e}");
+            let html = format!(
+                "<!doctype html><meta charset=\"utf-8\"><p>{}</p>",
+                escape_html(&e)
+            );
+            let _ = write_response(&mut stream, 502, "Bad Gateway", &html).await;
+        }
+    }
+}
+
+async fn search_html(
+    direct: &reqwest::Client,
+    proxy_client: Option<&reqwest::Client>,
+    upstreams: &Upstreams,
+    query: &str,
+) -> Result<String, String> {
+    if let Some(client) = proxy_client {
+        if !upstreams.duckduckgo.is_empty() {
+            if let Some(html) = duckduckgo_through_proxy(client, &upstreams.duckduckgo, query).await {
+                return Ok(html);
+            }
+            tracing::debug!(
+                "web_search: DuckDuckGo through the proxy gave no usable page; trying Bing through the proxy"
+            );
+        }
+        let hits = search(client, &upstreams.bing, query)
+            .await
+            .map_err(|e| format!("代理搜索失败：{e}"))?;
+        return Ok(render_search_html(&hits));
+    }
+    let hits = search(direct, &upstreams.bing, query).await?;
+    Ok(render_search_html(&hits))
+}
+
+fn is_duckduckgo_challenge(html: &str) -> bool {
+    let low = html.to_ascii_lowercase();
+    ["anomaly-modal", "id=\"challenge-form\"", "bots use duckduckgo too"]
+        .iter()
+        .any(|marker| low.contains(marker))
+}
+
+async fn duckduckgo_through_proxy(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    query: &str,
+) -> Option<String> {
+    for endpoint in endpoints {
+        let mut url = endpoint.clone();
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str("q=");
+        url.push_str(&url_encode(query));
+        let response = client
+            .get(&url)
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(
+                reqwest::header::ACCEPT_LANGUAGE,
+                "zh-CN,zh;q=0.9,en;q=0.8",
+            )
+            .send()
+            .await;
+        let Ok(response) = response else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(html) = response.text().await else {
+            continue;
+        };
+        if html.trim().is_empty() || is_duckduckgo_challenge(&html) {
+            continue;
+        }
+        return Some(html);
+    }
+    None
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> Result<(), String> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn hex_value(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                }
+                _ => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            },
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_value(body: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    for pair in text.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == name {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn query_value(target: &str, name: &str) -> Option<String> {
+    let query = target.split_once('?')?.1;
+    form_value(query.as_bytes(), name)
+}
+
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else if *byte == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+struct SearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        text.push_str("：");
+        text.push_str(&inner.to_string());
+        source = inner.source();
+    }
+    text
+}
+
+async fn search(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    query: &str,
+) -> Result<Vec<SearchHit>, String> {
+    let mut last_error = "没有可用的搜索端点".to_string();
+    let mut any_answered = false;
+    for endpoint in endpoints {
+        let mut url = endpoint.clone();
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str("q=");
+        url.push_str(&url_encode(query));
+        url.push_str("&count=10");
+        let response = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = format!("无法请求 {endpoint}：{}", describe_error(&e));
+                continue;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            last_error = format!("{endpoint} 返回 HTTP {status}");
+            continue;
+        }
+        let html = match response.text().await {
+            Ok(html) => html,
+            Err(e) => {
+                last_error = format!("读取 {endpoint} 响应失败：{}", describe_error(&e));
+                continue;
+            }
+        };
+        any_answered = true;
+        let hits = parse_bing_results(&html);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        last_error = format!("{endpoint} 返回的页面里没有找到搜索结果");
+    }
+    if any_answered {
+        Ok(Vec::new())
+    } else {
+        Err(last_error)
+    }
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = low[from..].find(&needle) {
+        let start = from + rel;
+        let after = start + needle.len();
+        let boundary_ok = start == 0
+            || low.as_bytes()[start - 1].is_ascii_whitespace()
+            || low.as_bytes()[start - 1] == b'<';
+        if !boundary_ok {
+            from = after;
+            continue;
+        }
+        let mut pos = after;
+        let bytes = low.as_bytes();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            from = after;
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let quote = bytes[pos];
+        if quote == b'"' || quote == b'\'' {
+            let value_start = pos + 1;
+            let value_end = tag[value_start..].find(quote as char)? + value_start;
+            return Some(tag[value_start..value_end].to_string());
+        }
+        let value_start = pos;
+        let mut value_end = bytes.len();
+        for (offset, b) in bytes[pos..].iter().enumerate() {
+            if b.is_ascii_whitespace() || *b == b'>' {
+                value_end = pos + offset;
+                break;
+            }
+        }
+        return Some(tag[value_start..value_end].to_string());
+    }
+    None
+}
+
+fn has_class(tag: &str, wanted: &str) -> bool {
+    attr_value(tag, "class")
+        .map(|classes| classes.split_whitespace().any(|c| c == wanted))
+        .unwrap_or(false)
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    let named = match entity {
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some(" "),
+        "ensp" | "emsp" => Some(" "),
+        "hellip" => Some("…"),
+        "mdash" => Some("—"),
+        "ndash" => Some("–"),
+        "lsquo" => Some("‘"),
+        "rsquo" => Some("’"),
+        "ldquo" => Some("“"),
+        "rdquo" => Some("”"),
+        _ => None,
+    };
+    if let Some(text) = named {
+        return Some(text.to_string());
+    }
+    let (digits, radix) = if let Some(rest) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+        (rest, 16)
+    } else if let Some(rest) = entity.strip_prefix('#') {
+        (rest, 10)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    char::from_u32(code).map(|c| c.to_string())
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Bing 的标题 / 摘要带内嵌标签与实体，转成 gaiacpp 期望的纯文本。
+fn html_to_text(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            match html[i..].find('>') {
+                Some(rel) => i += rel + 1,
+                None => break,
+            }
+        } else if bytes[i] == b'&' {
+            let decoded = html[i..]
+                .find(';')
+                .filter(|semi| *semi > 1 && *semi <= 12)
+                .and_then(|semi| decode_entity(&html[i + 1..i + semi]));
+            match decoded {
+                Some(text) => {
+                    out.push_str(&text);
+                    i = html[i..].find(';').map(|semi| i + semi + 1).unwrap_or(i + 1);
+                }
+                None => {
+                    out.push('&');
+                    i += 1;
+                }
+            }
+        } else if bytes[i].is_ascii_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 1;
+        } else {
+            let ch = html[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.trim().to_string()
+}
+
+fn decode_base64_url(input: &str) -> Option<String> {
+    fn value(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'-' | b'_' => Some(62 + (c == b'_') as u8),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for c in input.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = value(c)?;
+        buffer = (buffer << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1u32 << bits) - 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn normalize_bing_url(raw: &str) -> Option<String> {
+    let mut url = raw.trim().to_string();
+    let lower = url.to_ascii_lowercase();
+    let bing_redirect = lower.starts_with("https://www.bing.com/ck/a")
+        || lower.starts_with("https://cn.bing.com/ck/a")
+        || lower.starts_with("http://www.bing.com/ck/a");
+    if bing_redirect {
+        if let Some(u) = query_value(&url, "u") {
+            if let Some(encoded) = u.strip_prefix("a1") {
+                if let Some(decoded) = decode_base64_url(encoded) {
+                    url = decoded;
+                }
+            }
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn inner_text(segment: &str, from: usize, closing_tag: &str) -> Option<String> {
+    let low = segment.to_ascii_lowercase();
+    let end = low[from..].find(closing_tag)? + from;
+    Some(html_to_text(&segment[from..end]))
+}
+
+fn parse_bing_item(segment: &str) -> Option<SearchHit> {
+    let low = segment.to_ascii_lowercase();
+    let h2 = low.find("<h2")?;
+    let h2_end = low[h2..].find('>')? + h2;
+    let a = low[h2_end..].find("<a")? + h2_end;
+    let a_end = low[a..].find('>')? + a;
+    let href = attr_value(&segment[a..=a_end], "href")?;
+    let url = normalize_bing_url(&html_to_text(&href))?;
+    let title = inner_text(segment, a_end + 1, "</a>")?;
+    if title.is_empty() {
+        return None;
+    }
+
+    let after_title = low[a_end + 1..].find("</a>")? + a_end + 1 + 4;
+    let mut snippet = String::new();
+    let mut cursor = after_title;
+    let mut first_paragraph: Option<String> = None;
+    while let Some(rel) = low[cursor..].find("<p") {
+        let p = cursor + rel;
+        let Some(p_end_rel) = low[p..].find('>') else { break };
+        let p_end = p + p_end_rel;
+        let tag = &segment[p..=p_end];
+        let text = inner_text(segment, p_end + 1, "</p>").unwrap_or_default();
+        if first_paragraph.is_none() && !text.is_empty() {
+            first_paragraph = Some(text.clone());
+        }
+        if has_class(tag, "b_lineclamp2")
+            || attr_value(tag, "class")
+                .map(|c| c.split_whitespace().any(|x| x.starts_with("b_lineclamp")))
+                .unwrap_or(false)
+        {
+            snippet = text;
+            break;
+        }
+        cursor = p_end + 1;
+    }
+    if snippet.is_empty() {
+        snippet = first_paragraph.unwrap_or_default();
+    }
+    for tail in ["阅读更多", "Read more", "Read More"] {
+        if let Some(stripped) = snippet.strip_suffix(tail) {
+            snippet = stripped.trim().to_string();
+        }
+    }
+    Some(SearchHit { title, url, snippet })
+}
+
+fn parse_bing_results(html: &str) -> Vec<SearchHit> {
+    let low = html.to_ascii_lowercase();
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find("<li") {
+        let start = pos + rel;
+        let Some(close_rel) = low[start..].find('>') else { break };
+        let close = start + close_rel;
+        if has_class(&html[start..=close], "b_algo") {
+            starts.push((start, close + 1));
+        }
+        pos = close + 1;
+    }
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, (_, after_open)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map(|(s, _)| *s).unwrap_or(html.len());
+        if let Some(hit) = parse_bing_item(&html[*after_open..end]) {
+            if seen.insert(hit.url.clone()) {
+                hits.push(hit);
+                if hits.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// 输出 gaiacpp `WebTools::parseSearchHtml` 认识的 DuckDuckGo 结果结构。
+fn render_search_html(hits: &[SearchHit]) -> String {
+    let mut out = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search results</title></head><body><div id=\"links\">",
+    );
+    for hit in hits {
+        let url = escape_html(&hit.url);
+        out.push_str("<div class=\"result results_links\"><div class=\"result__body\">");
+        out.push_str("<h2 class=\"result__title\"><a rel=\"nofollow\" class=\"result__a\" href=\"");
+        out.push_str(&url);
+        out.push_str("\">");
+        out.push_str(&escape_html(&hit.title));
+        out.push_str("</a></h2>");
+        out.push_str("<a class=\"result__snippet\" href=\"");
+        out.push_str(&url);
+        out.push_str("\">");
+        out.push_str(&escape_html(&hit.snippet));
+        out.push_str("</a></div></div>");
+    }
+    out.push_str("</div></body></html>");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    const BING_FIXTURE: &str = "<html><body><ol id=\"b_results\">\
+<li class=\"b_algo\"><div class=\"b_tpcn\"><a href=\"https://ignored.example/\">ignored</a></div>\
+<h2><a href=\"https://example.com/a?x=1&amp;y=2\"><strong>Result</strong> A &amp; more</a></h2>\
+<div class=\"b_caption\"><p class=\"b_lineclamp2\">Snippet &quot;one&quot; &amp; two&hellip;<a class=\"b_algoReadMore\" href=\"https://example.com/a?x=1&amp;y=2\">阅读更多</a></p></div></li>\
+<li class=\"b_algo b_vtl_deeplinks\"><h2><a href=\"https://example.com/b\">Result B</a></h2>\
+<p class=\"b_lineclamp3\">Second <em>snippet</em></p></li>\
+</ol></body></html>";
+
+    #[test]
+    fn parses_bing_results_into_title_url_and_snippet() {
+        let hits = parse_bing_results(BING_FIXTURE);
+        assert_eq!(hits.len(), 2, "expected two results");
+        assert_eq!(hits[0].title, "Result A & more");
+        assert_eq!(hits[0].url, "https://example.com/a?x=1&y=2");
+        assert_eq!(hits[0].snippet, "Snippet \"one\" & two…");
+        assert_eq!(hits[1].title, "Result B");
+        assert_eq!(hits[1].url, "https://example.com/b");
+        assert_eq!(hits[1].snippet, "Second snippet");
+    }
+
+    #[test]
+    fn unwraps_bing_redirect_urls() {
+        let encoded = "aHR0cHM6Ly9leGFtcGxlLmNvbS9yZWRpcmVjdA";
+        let url = normalize_bing_url(&format!(
+            "https://www.bing.com/ck/a?!&&p=abc&u=a1{encoded}&ntb=1"
+        ))
+        .unwrap();
+        assert_eq!(url, "https://example.com/redirect");
+        assert!(normalize_bing_url("javascript:alert(1)").is_none());
+    }
+
+    #[test]
+    fn allowed_hosts_env_merges_without_dropping_existing_hosts() {
+        assert_eq!(
+            allowed_hosts_env(None, "127.66.66.66"),
+            "127.66.66.66"
+        );
+        assert_eq!(
+            allowed_hosts_env(Some(" my-host , 127.66.66.66 "), "127.66.66.66"),
+            "my-host,127.66.66.66"
+        );
+        assert_eq!(
+            allowed_hosts_env(Some("my-host"), "127.66.66.66"),
+            "my-host,127.66.66.66"
+        );
+    }
+
+    #[test]
+    fn parses_proxy_settings_and_rejects_unsupported_schemes() {
+        assert_eq!(
+            proxy_from_server_setting("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            proxy_from_server_setting("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080")
+                .as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(proxy_from_server_setting("socks=127.0.0.1:1080"), None);
+        assert_eq!(proxy_from_server_setting(""), None);
+        assert_eq!(normalize_proxy_url("socks5://127.0.0.1:1080"), None);
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert!(is_direct_proxy_setting(" Direct "));
+    }
+
+    const DDG_FIXTURE: &str = "<html><body><div class=\"result\">\
+<a class=\"result__a\" href=\"https://example.com/ddg\">DDG result</a>\
+<a class=\"result__snippet\">DDG snippet</a></div></body></html>";
+
+    /// 用本机假 HTTP 代理验证：桥在有代理时向代理发绝对 URL 请求，并原样返回
+    /// DuckDuckGo HTML 响应（gaiacpp 会用自己原生解析器读取它）。
+    #[tokio::test]
+    async fn bridge_uses_proxy_for_duckduckgo() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok((method, target, _headers, _body)) =
+                        read_http_request(&mut stream).await
+                    else {
+                        return;
+                    };
+                    let ok = method == "GET"
+                        && target.starts_with("http://ddg.invalid/html/?q=bridge+test");
+                    let (status, body) = if ok {
+                        ("200 OK", DDG_FIXTURE)
+                    } else {
+                        ("400 Bad Request", "unexpected proxy request")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let bridge = SearchBridge::start_with_config(
+            Upstreams {
+                bing: Vec::new(),
+                duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+            },
+            Some(format!("http://{proxy_addr}")),
+        )
+        .await
+        .unwrap();
+        assert!(bridge.uses_proxy);
+        let host_port = bridge
+            .base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .trim_end_matches("/html/")
+            .to_string();
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let body = "q=bridge+test&b=";
+        let request = format!(
+            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(
+            text.contains("class=\"result__a\" href=\"https://example.com/ddg\""),
+            "response was {text}"
+        );
+        assert!(text.contains("DDG snippet"), "response was {text}");
+        proxy_task.abort();
+    }
+
+    async fn mock_bing() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let html = BING_FIXTURE.to_string();
+                tokio::spawn(async move {
+                    let Ok((method, target, _headers, _body)) =
+                        read_http_request(&mut stream).await
+                    else {
+                        return;
+                    };
+                    assert_eq!(method, "GET");
+                    assert!(
+                        target.contains("q=bridge+test"),
+                        "Bing request target was {target}"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}/search"), task)
+    }
+
+    #[tokio::test]
+    async fn bridge_answers_gaiacpp_form_post_with_duckduckgo_html() {
+        let (endpoint, mock) = mock_bing().await;
+        let bridge = SearchBridge::start_with(vec![endpoint]).await.unwrap();
+        let base = bridge.base_url.clone();
+        let host_port = base
+            .strip_prefix("http://")
+            .expect("base URL should use http")
+            .trim_end_matches("/html/")
+            .to_string();
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let body = "q=bridge+test&b=";
+        let request = format!(
+            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(text.contains("class=\"result__a\""), "response was {text}");
+        assert!(
+            text.contains("href=\"https://example.com/a?x=1&amp;y=2\""),
+            "response was {text}"
+        );
+        assert!(text.contains("Result A &amp; more"), "response was {text}");
+        assert!(
+            text.contains("class=\"result__snippet\""),
+            "response was {text}"
+        );
+        assert!(text.contains("Snippet &quot;one&quot; &amp; two…"), "response was {text}");
+        assert!(text.contains("Second snippet"), "response was {text}");
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_rejects_an_empty_query_without_calling_bing() {
+        let (endpoint, mock) = mock_bing().await;
+        let bridge = SearchBridge::start_with(vec![endpoint]).await.unwrap();
+        let base = bridge.base_url.clone();
+        let host_port = base
+            .strip_prefix("http://")
+            .unwrap()
+            .trim_end_matches("/html/")
+            .to_string();
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let body = "q=&b=";
+        let request = format!(
+            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400"), "response was {text}");
+        mock.abort();
+    }
+
+    /// 用 `.scratch/bing-sample.html` 这类真实 Bing 页面校验解析器；默认不执行。
+    #[test]
+    fn parses_a_real_bing_html_file_when_requested() {
+        let Ok(path) = std::env::var("JIANPI_WEBSEARCH_HTML_FIXTURE") else {
+            return;
+        };
+        let html = std::fs::read_to_string(path).expect("read Bing HTML fixture");
+        let hits = parse_bing_results(&html);
+        assert!(!hits.is_empty(), "no hits parsed from the real Bing HTML");
+        assert!(hits.iter().any(|h| h.url.starts_with("https://")));
+        for hit in &hits {
+            assert!(!hit.title.is_empty());
+            assert!(!hit.url.is_empty());
+        }
+        println!("{} real Bing hits, first: {}", hits.len(), hits[0].title);
+    }
+
+    /// 真实 Bing 网络冒烟默认不跑：设置 JIANPI_WEBSEARCH_REAL_SMOKE=1。
+    #[tokio::test]
+    async fn real_bing_search_smoke_is_env_gated() {
+        if std::env::var("JIANPI_WEBSEARCH_REAL_SMOKE").as_deref() != Ok("1") {
+            return;
+        }
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("build reqwest client");
+        let hits = search(
+            &client,
+            &[BING_SEARCH_URL.to_string(), BING_FALLBACK_SEARCH_URL.to_string()],
+            "澳门 天气预报 一周",
+        )
+        .await
+        .expect("real Bing search");
+        assert!(!hits.is_empty(), "real Bing search returned no hits");
+        println!("{} real Bing hits, first: {}", hits.len(), hits[0].title);
+    }
+
+    /// 启一个 gaiacpp `serve --expose-tool-routes` 进程，POST `/v1/tools/web_search` 并返回它。
+    #[cfg(windows)]
+    async fn run_gaiacpp_tool_route(
+        bin: &str,
+        bridge: &SearchBridge,
+        query: &str,
+    ) -> serde_json::Value {
+        let root = std::env::temp_dir().join(format!("jianpi-websmoke-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("work");
+        let scratch = root.join("tmp");
+        let home = root.join("home");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut command = tokio::process::Command::new(bin);
+        command
+            .args([
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--server-key-env",
+                "JIANPI_SERVE_KEY",
+                "--expose-tool-routes",
+                "--cwd",
+            ])
+            .arg(&workspace)
+            .args([
+                "--base-url",
+                "http://127.0.0.1:9/v1",
+                "-m",
+                "test-model",
+                "--api-key-env",
+                "DEEPSEEK_API_KEY",
+                "--native-tools",
+                "always",
+                "--allow-dir",
+            ])
+            .arg(&scratch)
+            .env("JIANPI_SERVE_KEY", "test-serve-key")
+            .env("DEEPSEEK_API_KEY", "unused-test-key")
+            .env("GAIA_HOME", &home)
+            .env("GAIA_WEB_SEARCH_URL", &bridge.base_url)
+            .env("GAIA_WEB_ALLOWED_HOSTS", &bridge.host)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch)
+            .env("TMPDIR", &scratch)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn gaiacpp serve");
+        let stdout = child.stdout.take().expect("gaiacpp serve stdout");
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let read = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+        )
+        .await
+        .expect("gaiacpp serve did not print its ready line in time")
+        .expect("read gaiacpp serve ready line");
+        assert!(read > 0, "gaiacpp serve closed stdout before ready");
+        let ready: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("gaiacpp serve ready line is JSON");
+        let url = ready["url"].as_str().expect("ready line has url").to_string();
+
+        let client = reqwest::Client::new();
+        let body = serde_json::json!({ "query": query, "num_results": 5 }).to_string();
+        let response = client
+            .post(format!("{url}/v1/tools/web_search"))
+            .bearer_auth("test-serve-key")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .expect("call gaiacpp tool route");
+        let status = response.status();
+        let text = response.text().await.expect("read gaiacpp tool response");
+        assert_eq!(status, 200, "gaiacpp tool response: {text}");
+        let payload: serde_json::Value =
+            serde_json::from_str(&text).expect("gaiacpp tool response is JSON");
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = std::fs::remove_dir_all(&root);
+        payload
+    }
+
+    /// 用 gaiacpp 的 `serve --expose-tool-routes` 直接调用 `/v1/tools/web_search`，
+    /// 验证 gaiacpp 真的能通过 GAIA_WEB_SEARCH_URL 访问搜索桥并解析出结果；默认不跑，
+    /// 设置 JIANPI_GAIACPP_BIN 指向 v0.28.0 的 gaiacpp.exe 后执行。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn gaiacpp_tool_route_uses_the_bridge_when_requested() {
+        let Ok(bin) = std::env::var("JIANPI_GAIACPP_BIN") else {
+            return;
+        };
+        if bin.trim().is_empty() {
+            return;
+        }
+        let (endpoint, mock) = mock_bing().await;
+        let bridge = SearchBridge::start_with(vec![endpoint]).await.unwrap();
+        let payload = run_gaiacpp_tool_route(&bin, &bridge, "bridge test").await;
+        assert_eq!(payload["tool"], "web_search");
+        assert_eq!(payload["result"]["status"], "success");
+        assert_eq!(payload["result"]["count"], 2);
+        assert_eq!(
+            payload["result"]["results"][0]["url"],
+            "https://example.com/a?x=1&y=2"
+        );
+        assert_eq!(payload["result"]["results"][0]["title"], "Result A & more");
+        mock.abort();
+    }
+
+    /// 把通过系统代理抓到的真实 DuckDuckGo HTML 放进假 HTTP 代理，让 gaiacpp 的
+    /// 工具路由走「代理模式 → 搜索桥 → DuckDuckGo HTML」；默认不跑，同时需要
+    /// JIANPI_GAIACPP_BIN 与 JIANPI_WEBSEARCH_DDG_FIXTURE（HTML 文件路径）。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn gaiacpp_tool_route_accepts_real_duckduckgo_html_via_proxy_when_requested() {
+        let Ok(bin) = std::env::var("JIANPI_GAIACPP_BIN") else {
+            return;
+        };
+        let Ok(fixture_path) = std::env::var("JIANPI_WEBSEARCH_DDG_FIXTURE") else {
+            return;
+        };
+        if bin.trim().is_empty() {
+            return;
+        }
+        let html = std::fs::read_to_string(fixture_path).expect("read DuckDuckGo HTML fixture");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let html = html.clone();
+                tokio::spawn(async move {
+                    if let Ok((method, target, _headers, _body)) =
+                        read_http_request(&mut stream).await
+                    {
+                        let ok = method == "GET" && target.starts_with("http://ddg.invalid/html/");
+                        let (status, body) = if ok {
+                            ("200 OK", html)
+                        } else {
+                            ("400 Bad Request", "unexpected proxy request".to_string())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+        let bridge = SearchBridge::start_with_config(
+            Upstreams {
+                bing: Vec::new(),
+                duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+            },
+            Some(format!("http://{proxy_addr}")),
+        )
+        .await
+        .unwrap();
+        assert!(bridge.uses_proxy);
+        let payload = run_gaiacpp_tool_route(&bin, &bridge, "macau weather").await;
+        assert_eq!(payload["tool"], "web_search");
+        assert_eq!(payload["result"]["status"], "success");
+        let count = payload["result"]["count"].as_u64().unwrap_or(0);
+        assert!(count >= 3, "gaiacpp parsed only {count} DDG results: {payload}");
+        assert_eq!(payload["result"]["provider"], "duckduckgo");
+        assert!(payload["result"]["results"][0]["title"]
+            .as_str()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false));
+        assert!(payload["result"]["results"][0]["url"]
+            .as_str()
+            .map(|u| u.starts_with("http"))
+            .unwrap_or(false));
+        proxy_task.abort();
+    }
+}

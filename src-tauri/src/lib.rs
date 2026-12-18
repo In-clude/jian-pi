@@ -7,6 +7,7 @@ mod runtime;
 mod secrets;
 mod tray;
 mod voice;
+mod websearch;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

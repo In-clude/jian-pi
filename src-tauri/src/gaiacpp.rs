@@ -118,6 +118,7 @@ struct Inner {
     pending_approvals: HashMap<String, PendingApproval>,
     stderr_tail: VecDeque<String>,
     proxy: Option<ActiveProxy>,
+    search_bridge: Option<crate::websearch::SearchBridge>,
 }
 
 pub struct GaiaCppRuntime {
@@ -149,6 +150,7 @@ impl GaiaCppRuntime {
                 pending_approvals: HashMap::new(),
                 stderr_tail: VecDeque::new(),
                 proxy: None,
+                search_bridge: None,
             }),
             limits: Limits::default(),
             #[cfg(test)]
@@ -182,6 +184,7 @@ impl GaiaCppRuntime {
                     pending_approvals: HashMap::new(),
                     stderr_tail: VecDeque::new(),
                     proxy: None,
+                    search_bridge: None,
                 }),
                 limits,
                 events: Some(tx),
@@ -252,6 +255,10 @@ impl GaiaCppRuntime {
                 "baseUrl": p.base_url,
                 "upstream": p.upstream,
             })),
+            "webSearch": inner.search_bridge.as_ref().map(|b| json!({
+                "endpoint": b.base_url,
+                "usesProxy": b.uses_proxy,
+            })),
         })
     }
 
@@ -318,6 +325,23 @@ impl GaiaCppRuntime {
             .as_ref()
             .map(|p| p.base_url.clone())
             .unwrap_or_else(|| upstream_base.clone());
+        // gaiacpp 自带的 web_search 只走 DuckDuckGo，连接失败时也不会回退到 Tavily/Brave/
+        // SearXNG；在宿主起一个回环搜索桥，把 Bing 结果转成 gaiacpp 认识的 DuckDuckGo
+        // HTML。用户显式设置了 GAIA_WEB_SEARCH_URL 时尊重其选择，不启动搜索桥。
+        let external_search_url = std::env::var("GAIA_WEB_SEARCH_URL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let search_bridge = if external_search_url {
+            None
+        } else {
+            match crate::websearch::SearchBridge::start().await {
+                Ok(bridge) => Some(bridge),
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    None
+                }
+            }
+        };
         let model = cfg.gaiacpp.effective_model();
         let args = build_args_resolved(
             &cfg.gaiacpp,
@@ -344,6 +368,14 @@ impl GaiaCppRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(bridge) = &search_bridge {
+            cmd.env("GAIA_WEB_SEARCH_URL", &bridge.base_url);
+            let existing_hosts = std::env::var("GAIA_WEB_ALLOWED_HOSTS").ok();
+            cmd.env(
+                "GAIA_WEB_ALLOWED_HOSTS",
+                crate::websearch::allowed_hosts_env(existing_hosts.as_deref(), &bridge.host),
+            );
+        }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -380,6 +412,7 @@ impl GaiaCppRuntime {
             inner.pending_approvals.clear();
             inner.stderr_tail.clear();
             inner.proxy = proxy;
+            inner.search_bridge = search_bridge;
             generation
         };
 
@@ -753,7 +786,7 @@ impl GaiaCppRuntime {
             "gaiacpp 输出单行超过 {} 字节上限，已停止",
             self.limits.max_line_bytes
         );
-        let (child, sender, pending, proxy, new_generation) = {
+        let (child, sender, pending, proxy, search_bridge, new_generation) = {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
                 return;
@@ -772,6 +805,7 @@ impl GaiaCppRuntime {
                 inner.stdin_tx.take(),
                 pending,
                 inner.proxy.take(),
+                inner.search_bridge.take(),
                 inner.generation,
             )
         };
@@ -781,6 +815,7 @@ impl GaiaCppRuntime {
         }
         drop(sender);
         drop(proxy);
+        drop(search_bridge);
         if let Some(mut child) = child {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -800,7 +835,7 @@ impl GaiaCppRuntime {
         read_error: Option<String>,
         ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
-        let (child, sender, pending, proxy, stderr_tail) = {
+        let (child, sender, pending, proxy, search_bridge, stderr_tail) = {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
                 return;
@@ -821,11 +856,13 @@ impl GaiaCppRuntime {
                 inner.stdin_tx.take(),
                 pending,
                 inner.proxy.take(),
+                inner.search_bridge.take(),
                 stderr_tail,
             )
         };
         drop(sender);
         drop(proxy);
+        drop(search_bridge);
 
         let mut exit_code = None;
         if let Some(mut child) = child {
@@ -881,7 +918,7 @@ impl GaiaCppRuntime {
     }
 
     async fn teardown(&self) -> Vec<PendingApproval> {
-        let (child, sender, pending, proxy) = {
+        let (child, sender, pending, proxy, search_bridge) = {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1);
             inner.active_query = None;
@@ -896,10 +933,12 @@ impl GaiaCppRuntime {
                 inner.stdin_tx.take(),
                 pending,
                 inner.proxy.take(),
+                inner.search_bridge.take(),
             )
         };
         drop(sender);
         drop(proxy);
+        drop(search_bridge);
         if let Some(mut child) = child {
             if tokio::time::timeout(self.limits.stop_grace, child.wait())
                 .await
@@ -1295,7 +1334,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-async fn read_http_request(
+pub(crate) async fn read_http_request(
     stream: &mut TcpStream,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), String> {
     let mut buf = Vec::<u8>::new();
@@ -1846,6 +1885,8 @@ if (scenario === "no_ready") {
     temp_env: process.env.TEMP ?? "",
     tmp_env: process.env.TMP ?? "",
     tmpdir_env: process.env.TMPDIR ?? "",
+    web_search_url: process.env.GAIA_WEB_SEARCH_URL ?? "",
+    web_allowed_hosts: process.env.GAIA_WEB_ALLOWED_HOSTS ?? "",
   });
 }
 
@@ -2252,6 +2293,19 @@ rl.on("close", () => {
         assert_eq!(initial_status["temp_env"], scratch_text);
         assert_eq!(initial_status["tmp_env"], scratch_text);
         assert_eq!(initial_status["tmpdir_env"], scratch_text);
+        // gaiacpp 的 web_search 必须接到宿主的本地搜索桥（Bing → DuckDuckGo HTML）。
+        let search_url = initial_status["web_search_url"].as_str().unwrap_or("");
+        assert!(
+            search_url.starts_with("http://127.66.66.66:") && search_url.ends_with("/html/"),
+            "web_search_url was {search_url}"
+        );
+        let allowed_hosts = initial_status["web_allowed_hosts"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            allowed_hosts.split(',').any(|h| h == "127.66.66.66"),
+            "web_allowed_hosts was {allowed_hosts}"
+        );
 
         rt.submit("hello", None).await.expect("submit");
         let mut saw_token = false;
