@@ -69,13 +69,37 @@ pub fn shell_rid() -> Option<u32> {
     }
 }
 
+pub const MEDIUM_RID: u32 = 0x2000;
+
 pub fn label(rid: u32) -> &'static str {
     match rid {
         0x0000 => "Untrusted",
-        0x1000 => "Medium",
-        0x2000 => "High",
-        0x3000 => "System",
-        0x4000 => "Protected",
+        0x1000 => "Low",
+        0x2000 => "Medium",
+        0x2100 => "MediumPlus",
+        0x3000 => "High",
+        0x4000 => "System",
+        0x5000 => "Protected",
         _ => "Unknown",
+    }
+}
+
+pub fn current_is_low() -> bool {
+    current_rid().is_some_and(|rid| rid < MEDIUM_RID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_matches_mandatory_rid_constants() {
+        assert_eq!(label(0x0000), "Untrusted");
+        assert_eq!(label(0x1000), "Low");
+        assert_eq!(label(MEDIUM_RID), "Medium");
+        assert_eq!(label(0x2100), "MediumPlus");
+        assert_eq!(label(0x3000), "High");
+        assert_eq!(label(0x4000), "System");
+        assert_eq!(label(0x5000), "Protected");
     }
 }

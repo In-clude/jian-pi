@@ -136,6 +136,12 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
         )
         .try_init();
 
+    #[cfg(windows)]
+    if integrity::current_is_low() {
+        tracing::warn!(
+            "当前进程以 Low 完整性级别运行；gaiacpp 拉起的 Git Bash 会启动失败（NtCreateDirectoryObject）。请改用 release\\jian-pi.exe，或在标准权限终端运行 npm run tauri dev。"
+        );
+    }
     let root = config::data_dir();
     startup_log(format!("data root: {}", root.display()));
     tracing::info!("data root: {}", root.display());

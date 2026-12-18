@@ -39,6 +39,11 @@ pub async fn get_bootstrap_state(rt: Rt<'_>, app: AppHandle) -> Result<Value, St
         "config": cfg,
         "pi": pi_location,
         "gaiacpp": gaiacpp_location,
+        "integrity": {
+            "current": crate::integrity::current_rid().map(crate::integrity::label),
+            "shell": crate::integrity::shell_rid().map(crate::integrity::label),
+            "low": crate::integrity::current_is_low(),
+        },
         "runtime": rt.snapshot().await,
     }))
 }

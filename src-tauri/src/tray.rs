@@ -104,11 +104,18 @@ pub fn create(app: &AppHandle) -> bool {
                 crate::integrity::current_rid(),
                 crate::integrity::shell_rid(),
             ) {
-                (Some(app), Some(shell)) if shell > app => format!(
-                    "托盘注册被 Windows UIPI 拒绝：当前进程 {} 完整性，系统托盘 {} 完整性。请以管理员运行简 Pi，或把 Explorer 重启为标准用户后重试。",
-                    crate::integrity::label(app),
-                    crate::integrity::label(shell)
-                ),
+                (Some(app), Some(shell)) if shell > app => {
+                    let advice = if app < crate::integrity::MEDIUM_RID {
+                        "当前进程为 Low 完整性（常见于 DSH 工作区里的 dev 版 jian-pi.exe），gaiacpp 的 Git Bash 也会启动失败；请改用 release\\jian-pi.exe，或在标准权限终端重新运行 npm run tauri dev。"
+                    } else {
+                        "请以管理员运行简 Pi，或把 Explorer 重启为标准用户后重试。"
+                    };
+                    format!(
+                        "托盘注册被 Windows UIPI 拒绝：当前进程 {} 完整性，系统托盘 {} 完整性。{advice}",
+                        crate::integrity::label(app),
+                        crate::integrity::label(shell)
+                    )
+                }
                 _ => format!("Shell_NotifyIcon 注册失败（错误 {error}）"),
             };
             mark_failure(message.clone());

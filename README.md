@@ -35,6 +35,8 @@ npm install
 npm run tauri dev
 ```
 
+> `npm run tauri dev` 会先把 `src-tauri/target/debug` 设为 Medium 完整性，让新构建的 debug 版继承该标签，避免在 DSH 工作区里构建时 `jian-pi.exe` 变成 Low 完整性而导致 gaiacpp 的 Git Bash 无法启动；若进程仍以 Low 运行，启动时会在对话中提示。
+
 > 在 DSH 的受控子进程中运行时，应用进程可能无法写 `%LOCALAPPDATA%` 与 HKCU Run。
 > 开发时用工作区目录隔离：
 

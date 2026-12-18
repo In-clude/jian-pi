@@ -932,6 +932,14 @@ export async function initAgent(): Promise<void> {
     stopHistoryPersistence();
     activeCore.value = core;
     dynamicCommands.value = [];
+    const integrity = asRecord(boot?.integrity);
+    if (integrity?.low === true) {
+      appendSystem(
+        `当前进程运行在 ${str(integrity?.current, "Low")} 完整性级别；gaiacpp 的 bash_execute 会因 Git Bash 无法启动而失败（NtCreateDirectoryObject）。\n` +
+          "常见原因是 DSH 工作区里的 dev 版 jian-pi.exe 继承了 Low 标签。请改用 release\\jian-pi.exe，或在标准权限终端重新运行 npm run tauri dev（启动脚本会把 debug 版设为 Medium）。",
+        "完整性级别过低",
+      );
+    }
     if (core === "gaiacpp") {
       const gaia = asRecord(boot?.gaiacpp);
       if (gaia?.found !== true) {
