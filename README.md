@@ -12,13 +12,13 @@
 - 圆球状态组件、思考折叠组件、工具卡片
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
-- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、前端历史显示恢复
+- gaiacpp 默认内核：内置 gaiacpp v0.28.0（Windows x64）二进制并在首次启动解压到数据目录；通过 `gaiacpp --stdio` JSONL 子进程接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、前端历史显示恢复、思考字数进度（`status.phase="reasoning"` 的 `words` 显示为“思考中… N 字”，回答开始时移除；gaiacpp 不提供思考正文）
 - 斜杠命令系统：`/` 菜单、模糊过滤、键盘选择、`/help`
 - Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒；检测到说话后静音约 1.5 秒自动停止，8 秒未检测到语音也会停止，点击按键可提前结束）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/approval`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：35 个前端单元测试通过；24 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试）；`cargo check` / `cargo build` 通过
+- 测试：44 个前端单元测试通过；24 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 

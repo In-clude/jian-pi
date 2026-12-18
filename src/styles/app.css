@@ -428,6 +428,19 @@ textarea {
   background: rgba(15, 23, 42, 0.35);
 }
 
+.thinking-progress {
+  display: flex;
+  align-items: center;
+  margin: 6px 0;
+  padding: 6px 9px;
+  border: 1px dashed rgba(148, 163, 184, 0.24);
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.35);
+  color: #a5b4fc;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .thinking-head {
   width: 100%;
   display: flex;

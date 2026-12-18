@@ -68,6 +68,13 @@ export function MessageView({
               />
             );
           }
+          if (block.kind === "thinking-progress") {
+            return (
+              <div key={i} class="thinking-progress">
+                思考中… {block.words} 字
+              </div>
+            );
+          }
           if (block.kind === "approval") {
             return (
               <ApprovalView

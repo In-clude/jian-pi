@@ -13,6 +13,12 @@ export interface ThinkingBlockData {
   collapsed: boolean;
 }
 
+/** gaiacpp 只报告思考字数；这是瞬时进度，不是可展开的思考正文。 */
+export interface ThinkingProgressBlock {
+  kind: "thinking-progress";
+  words: number;
+}
+
 export interface ToolBlock {
   kind: "tool";
   id: string;
@@ -40,7 +46,7 @@ export interface ApprovalBlock {
   reason?: string;
 }
 
-export type Block = TextBlock | ThinkingBlockData | ToolBlock | ApprovalBlock;
+export type Block = TextBlock | ThinkingBlockData | ThinkingProgressBlock | ToolBlock | ApprovalBlock;
 
 export type CoreName = "pi" | "gaiacpp";
 

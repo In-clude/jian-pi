@@ -69,6 +69,48 @@ describe("gaiacpp streaming and terminal events", () => {
     expect(textOf()).toBe("final");
   });
 
+  describe("reasoning word count", () => {
+    function progress() {
+      return messages.value.flatMap((m) => m.blocks).filter((b) => b.kind === "thinking-progress");
+    }
+
+    it("shows and updates the live count, then clears it when the answer starts", () => {
+      handleRuntimeState("busy", "运行中");
+      handleGaiaEvent({ type: "status", phase: "reasoning", words: 12 });
+      expect(progress()).toEqual([{ kind: "thinking-progress", words: 12 }]);
+      handleGaiaEvent({ type: "status", phase: "reasoning", words: 345 });
+      expect(progress()).toEqual([{ kind: "thinking-progress", words: 345 }]);
+      handleGaiaEvent({ type: "token", delta: "OK" });
+      expect(progress()).toHaveLength(0);
+      expect(textOf()).toBe("OK");
+      handleGaiaEvent({ type: "final", answer: "OK" });
+      expect(messages.value).toHaveLength(1);
+    });
+
+    it("clears on a tool call and reappears for the next reasoning round", () => {
+      handleGaiaEvent({ type: "status", phase: "reasoning", words: 5 });
+      handleGaiaEvent({ type: "tool_call", tool: "file_read", args: { path: "a.txt" } });
+      expect(progress()).toHaveLength(0);
+      handleGaiaEvent({ type: "tool_result", tool: "file_read", data: "content" });
+      handleGaiaEvent({ type: "status", phase: "reasoning", words: 8 });
+      expect(progress()).toEqual([{ kind: "thinking-progress", words: 8 }]);
+      handleGaiaEvent({ type: "token", delta: "done" });
+      expect(progress()).toHaveLength(0);
+      handleGaiaEvent({ type: "final", answer: "done" });
+    });
+
+    it("leaves no progress or empty bubble when reasoning ends without an answer", () => {
+      handleGaiaEvent({ type: "status", phase: "reasoning", words: 3 });
+      handleGaiaEvent({ type: "final", answer: "" });
+      expect(messages.value).toHaveLength(0);
+    });
+
+    it("ignores reasoning status without a numeric word count", () => {
+      handleGaiaEvent({ type: "status", phase: "reasoning" });
+      expect(messages.value).toHaveLength(0);
+    });
+  });
+
   it("turns error into visible assistant text and returns to idle", () => {
     handleGaiaEvent({ type: "token", delta: "partial" });
     handleGaiaEvent({ type: "error", detail: "model request failed: 500" });

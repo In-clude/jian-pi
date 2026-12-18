@@ -124,6 +124,28 @@ function endThinking(id: string, text?: string): void {
   });
 }
 
+function setThinkingProgress(id: string, words: number): void {
+  patchMessage(id, (m) => {
+    const blocks = [...m.blocks];
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const b = blocks[i];
+      if (b && b.kind === "thinking-progress") {
+        blocks[i] = { ...b, words };
+        return { ...m, blocks };
+      }
+    }
+    blocks.push({ kind: "thinking-progress", words });
+    return { ...m, blocks };
+  });
+}
+
+function clearThinkingProgress(id: string): void {
+  patchMessage(id, (m) => {
+    if (!m.blocks.some((b) => b.kind === "thinking-progress")) return m;
+    return { ...m, blocks: m.blocks.filter((b) => b.kind !== "thinking-progress") };
+  });
+}
+
 function upsertTool(
   id: string,
   toolCallId: string,
@@ -235,6 +257,8 @@ function sanitizeForStorage(list: ChatMessage[]): ChatMessage[] {
     if (message.role !== "user" && message.role !== "assistant") continue;
     const blocks: Block[] = [];
     for (const block of message.blocks) {
+      // 思考进度只在运行时有意义，恢复历史时没有对应的 status 流。
+      if (block.kind === "thinking-progress") continue;
       if (block.kind === "tool" && block.state === "running") {
         blocks.push({ ...block, state: "error", endedAt: block.endedAt ?? Date.now() });
       } else if (block.kind === "approval" && block.state === "pending") {
@@ -528,24 +552,29 @@ export async function setApprovalMode(mode: ApprovalMode): Promise<void> {
 
 function finalizeStreaming(): void {
   // 内核收尾或退出后不可能再有工具/审批在等待；残留的只能是中断的调用或审批。
-  messages.value = messages.value.map((m) => ({
-    ...m,
-    streaming: false,
-    blocks: m.blocks.map((b) => {
-      if (b.kind === "tool" && b.state === "running") {
-        return { ...b, state: "error" as const, endedAt: Date.now() };
-      }
-      if (b.kind === "approval" && b.state === "pending") {
-        return {
-          ...b,
-          state: "timeout" as const,
-          reason: b.reason ?? "interrupted",
-          endedAt: Date.now(),
-        };
-      }
-      return b;
-    }),
-  }));
+  messages.value = messages.value
+    .map((m) => ({
+      ...m,
+      streaming: false,
+      blocks: m.blocks
+        .filter((b) => b.kind !== "thinking-progress")
+        .map((b) => {
+          if (b.kind === "tool" && b.state === "running") {
+            return { ...b, state: "error" as const, endedAt: Date.now() };
+          }
+          if (b.kind === "approval" && b.state === "pending") {
+            return {
+              ...b,
+              state: "timeout" as const,
+              reason: b.reason ?? "interrupted",
+              endedAt: Date.now(),
+            };
+          }
+          return b;
+        }),
+    }))
+    // 只有思考进度时用户还没看到任何内容，收尾时不留一个空气泡。
+    .filter((m) => m.role !== "assistant" || m.blocks.length > 0);
   currentAssistant = null;
 }
 
@@ -779,6 +808,13 @@ export function handleGaiaEvent(payload: unknown): void {
 
   switch (type) {
     case "status": {
+      if (event.phase === "reasoning") {
+        const words = optionalNumber(event.words);
+        if (words !== undefined) {
+          setThinkingProgress(ensureAssistant(), Math.max(0, Math.round(words)));
+        }
+        return;
+      }
       if (event.retracts_answer === true) {
         const id = currentAssistant;
         if (id) {
@@ -792,22 +828,26 @@ export function handleGaiaEvent(payload: unknown): void {
     }
     case "token": {
       const id = ensureAssistant();
+      clearThinkingProgress(id);
       appendText(id, str(event.delta));
       setOrb("thinking");
       return;
     }
     case "tool_call": {
+      clearThinkingProgress(ensureAssistant());
       const idHint = str(event.id) || str(event.call_id) || str(event.tool_call_id);
       addGaiaTool(idHint || nextId("tool"), str(event.tool, "tool"), event.args);
       setOrb("thinking");
       return;
     }
     case "tool_result": {
+      clearThinkingProgress(ensureAssistant());
       const idHint = str(event.id) || str(event.call_id) || str(event.tool_call_id);
       resolveGaiaTool(idHint, str(event.tool, "tool"), event.data);
       return;
     }
     case "needs_confirmation": {
+      clearThinkingProgress(ensureAssistant());
       addGaiaApproval(event);
       setOrb("thinking");
       return;
