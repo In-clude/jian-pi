@@ -128,7 +128,7 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`（28.25 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`（28.26 MiB，内含 gaiacpp v0.28.0，需系统 WebView2）
 - 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`（约 7.59 MiB）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`
 
@@ -149,9 +149,10 @@ npm run release
 
 ## 绿色版
 
-直接运行 `release/jian-pi.exe`。首次启动会优先使用 `%LOCALAPPDATA%\JianPi`；启动时会真的写一个
-探针文件确认目录可写（只看“目录存在”会误判），不可写就自动回退到 exe 同目录的 `JianPiData`
-（配置、会话、日志、WebView 缓存都在这里），不会静默退出。
+直接运行 `release/jian-pi.exe`。如果 exe 同目录已经存在带 `config.json` 的 `JianPiData`，会优先继续
+使用这个绿色版目录；否则首次启动优先使用 `%LOCALAPPDATA%\JianPi`。启动时会真的写一个探针文件确认
+目录可写（只看“目录存在”会误判），不可写就自动回退到 exe 同目录的 `JianPiData`（配置、会话、日志、
+WebView 缓存都在这里），不会静默退出。
 
 如果仍然打不开，请看 `%TEMP%\jianpi-startup.log`，或把 exe 放到有写权限的目录再试。
 

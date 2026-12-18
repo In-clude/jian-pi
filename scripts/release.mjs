@@ -72,6 +72,13 @@ run("powershell.exe", [
   `Unblock-File -LiteralPath ${unblockPaths} -ErrorAction Stop`,
 ]);
 
+// DSH 等沙箱会把 workspace 内文件的强制完整性标签设为 Low，从那里启动的进程
+// 也会继承 Low；Git Bash/MSYS2 的共享命名空间无法与普通用户进程共用。发布产物
+// 设为普通用户所对应的 Medium，安装版和绿色版都能正常启动 gaiacpp 的 shell。
+for (const file of [standalone, installer, releaseExe, releaseInstaller]) {
+  run("icacls.exe", [file, "/setintegritylevel", "M"]);
+}
+
 const mib = (file) => (statSync(file).size / 1024 / 1024).toFixed(2);
 console.log('Signed release artifacts are ready:');
 console.log(`  ${releaseExe} (${mib(releaseExe)} MiB)`);

@@ -290,14 +290,22 @@ fn resolve_data_dir() -> PathBuf {
         }
     }
 
+    let portable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("JianPiData")));
+    if let Some(portable) = &portable {
+        // 已存在的绿色版数据应继续使用，即使用户账户此时也能写 LocalAppData。
+        if portable.join("config.json").is_file() && is_writable(portable) {
+            return portable.clone();
+        }
+    }
+
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(local) = dirs::data_local_dir() {
         candidates.push(local.join("JianPi"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("JianPiData"));
-        }
+    if let Some(portable) = portable {
+        candidates.push(portable);
     }
     candidates.push(std::env::temp_dir().join("JianPi"));
 

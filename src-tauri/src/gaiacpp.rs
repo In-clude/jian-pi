@@ -1614,10 +1614,36 @@ fn bundled_gaiacpp_path(root: &Path) -> PathBuf {
         .join("gaiacpp.exe")
 }
 
+#[cfg(windows)]
+fn ensure_medium_integrity(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("icacls.exe")
+        .arg(path)
+        .arg("/setintegritylevel")
+        .arg("M")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("无法设置内置 gaiacpp 的完整性级别（{}）：{e}", path.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "无法设置内置 gaiacpp 的完整性级别（{}）：icacls 退出码 {:?}",
+            path.display(),
+            status.code()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_bundled_gaiacpp(root: &Path) -> Result<PathBuf, String> {
     let dest = bundled_gaiacpp_path(root);
     if let Ok(meta) = std::fs::metadata(&dest) {
         if meta.len() == BUNDLED_GAIACPP.len() as u64 {
+            #[cfg(windows)]
+            if let Err(e) = ensure_medium_integrity(&dest) {
+                tracing::warn!("{e}");
+            }
             return Ok(dest);
         }
     }
@@ -1639,6 +1665,10 @@ fn ensure_bundled_gaiacpp(root: &Path) -> Result<PathBuf, String> {
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("无法启用内置 gaiacpp（{}）：{e}", dest.display()));
+    }
+    #[cfg(windows)]
+    if let Err(e) = ensure_medium_integrity(&dest) {
+        tracing::warn!("{e}");
     }
     Ok(dest)
 }

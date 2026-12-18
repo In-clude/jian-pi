@@ -111,6 +111,7 @@ npm run tauri dev
 - 包镜像：`src-tauri/.cargo/config.toml` 使用 rsproxy；不要随意删除
 - 前端端口固定 5173；启动前若被占用，先结束监听进程
 - `dist/`、`node_modules/`、`src-tauri/target/`、`.data/`、`.scratch/` 都是本地产物，不要提交
+- DSH 的 workspace 会给文件打 Low 完整性标签；`release.mjs` 会把发布产物设为 Medium 完整性并解除 `Zone.Identifier`，应用解压/复用内置 gaiacpp 时也会把托管 exe 设为 Medium，避免 gaiacpp 的 Git Bash 在 Low 令牌下因 MSYS2 命名空间冲突而启动失败（`NtCreateDirectoryObject ... 0xC0000022`）
 
 **DPI / 窗口尺寸**：Tauri 的 `set_size` 在本机高 DPI 下不可靠。窗口尺寸由前端上报 `devicePixelRatio`，Rust 命令 `ui_set_scale` 用 Win32 设置外框。不要删除或绕过这条链路。
 
