@@ -2,6 +2,8 @@
 
 **项目目标：轻量化的个人电脑助手。**
 
+本仓库代码采用 [MIT 许可证](LICENSE)。内置的 `gaiacpp.exe` 等第三方组件保留各自原许可证（见 `src-tauri/resources/gaiacpp-LICENSE.md`）。
+
 基于 Pi / gaiacpp 双可选内核 + Tauri 2 + Preact 构建，当前完成 **Phase 0 / Phase 1**、**Phase 1.5** 的 gaiacpp 适配与 **Phase 2** 语音；**gaiacpp 是默认内核**（内置 v0.28.0 二进制），Pi 仍保留为可选内核。
 
 ![简 Pi 界面一览：Phase 1 单对话框、Release 构建、斜杠命令菜单、API Key 掩码输入、托盘不可用提示](docs/screenshots/overview.png)
