@@ -290,6 +290,7 @@ describe("gaiacpp command gating", () => {
       "provider",
       "voice",
       "approval",
+      "proxy",
     ]) {
       expect(GAIACPP_COMMANDS).toContain(name);
       expect(commandSupportedByCore(name, "gaiacpp")).toBe(true);

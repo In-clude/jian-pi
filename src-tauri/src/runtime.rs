@@ -605,6 +605,44 @@ impl Runtime {
         Ok(json!({ "mode": mode }))
     }
 
+    pub async fn websearch_proxy_status(&self) -> Value {
+        let cfg = self.config().await;
+        let resolution = crate::websearch::resolve_proxy(&cfg.web_search.proxy);
+        let snapshot = self.gaiacpp.snapshot().await;
+        let bridge = snapshot
+            .get("webSearch")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let bridge_active = bridge.is_object();
+        let bridge_uses_proxy = bridge
+            .get("usesProxy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        json!({
+            "configured": cfg.web_search.proxy,
+            "mode": crate::websearch::proxy_mode(&cfg.web_search.proxy),
+            "effectiveProxy": resolution.url,
+            "source": resolution.source,
+            "bridgeActive": bridge_active,
+            "bridgeUsesProxy": bridge_uses_proxy,
+            "bridge": bridge,
+        })
+    }
+
+    pub async fn set_websearch_proxy(&self, raw: &str) -> Result<Value, String> {
+        let normalized = crate::websearch::parse_proxy_setting(raw)?;
+        let mut cfg = self.config().await;
+        cfg.web_search.proxy = normalized;
+        let resolved = crate::websearch::resolve_proxy(&cfg.web_search.proxy);
+        self.replace_config(cfg).await?;
+        let bridge_updated = self.gaiacpp.apply_search_proxy(resolved.url).await?;
+        let mut status = self.websearch_proxy_status().await;
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("bridgeUpdated".into(), json!(bridge_updated));
+        }
+        Ok(status)
+    }
+
     pub async fn gaiacpp_set_provider(
         &self,
         provider: &str,

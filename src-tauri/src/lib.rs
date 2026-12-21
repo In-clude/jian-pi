@@ -271,6 +271,8 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::voice_probe,
             commands::config_get,
             commands::config_set,
+            commands::websearch_proxy_get,
+            commands::websearch_proxy_set,
             commands::secret_set,
             commands::secret_has,
             commands::secret_delete,

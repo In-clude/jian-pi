@@ -213,6 +213,16 @@ pub async fn config_set(app: AppHandle, rt: Rt<'_>, config: Value) -> Result<App
 }
 
 #[tauri::command]
+pub async fn websearch_proxy_get(rt: Rt<'_>) -> Result<Value, String> {
+    Ok(rt.websearch_proxy_status().await)
+}
+
+#[tauri::command]
+pub async fn websearch_proxy_set(rt: Rt<'_>, proxy: String) -> Result<Value, String> {
+    rt.set_websearch_proxy(&proxy).await
+}
+
+#[tauri::command]
 pub async fn secret_set(name: String, value: String) -> Result<(), String> {
     secrets::set(&name, &value)
 }

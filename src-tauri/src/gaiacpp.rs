@@ -257,7 +257,7 @@ impl GaiaCppRuntime {
             })),
             "webSearch": inner.search_bridge.as_ref().map(|b| json!({
                 "endpoint": b.base_url,
-                "usesProxy": b.uses_proxy,
+                "usesProxy": b.uses_proxy(),
             })),
         })
     }
@@ -334,7 +334,7 @@ impl GaiaCppRuntime {
         let search_bridge = if external_search_url {
             None
         } else {
-            match crate::websearch::SearchBridge::start().await {
+            match crate::websearch::SearchBridge::start(&cfg.web_search.proxy).await {
                 Ok(bridge) => Some(bridge),
                 Err(e) => {
                     tracing::warn!("{e}");
@@ -958,6 +958,16 @@ impl GaiaCppRuntime {
         }
         self.set_state(RuntimeState::Stopped, "已停止").await;
         Ok(self.snapshot().await)
+    }
+
+    /// 更新当前搜索桥的代理；搜索桥未运行时返回 false，由下次启动按配置创建。
+    pub async fn apply_search_proxy(&self, proxy: Option<String>) -> Result<bool, String> {
+        let inner = self.inner.lock().await;
+        let Some(bridge) = inner.search_bridge.as_ref() else {
+            return Ok(false);
+        };
+        bridge.set_proxy(proxy)?;
+        Ok(true)
     }
 
     async fn submit_with_kind(

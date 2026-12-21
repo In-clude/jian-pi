@@ -83,6 +83,56 @@ async function persistAgentConfig(patch: {
   await call("config_set", { config: cfg });
 }
 
+function proxySourceText(source: string): string {
+  switch (source) {
+    case "env":
+      return "环境变量";
+    case "system":
+      return "Windows 系统代理";
+    default:
+      return source || "未知";
+  }
+}
+
+function describeProxy(status: Json, core: string): string[] {
+  const mode = text(status.mode, "auto");
+  const effective = text(status.effectiveProxy);
+  const configured = text(status.configured);
+  const source = text(status.source);
+  const lines: string[] = [];
+  if (mode === "direct") {
+    lines.push("web_search 代理：强制直连（不探测环境变量与系统代理）");
+  } else if (mode === "custom") {
+    lines.push(
+      `web_search 代理：${effective || configured || "已配置"}（指定代理，优先于环境变量与系统代理）`,
+    );
+    if (!effective) {
+      lines.push("注意：保存的代理地址无效或不受支持，搜索桥会退回直连 Bing；请用 /proxy <url> 重新设置。");
+    }
+  } else {
+    lines.push("web_search 代理：自动检测");
+    if (effective) {
+      lines.push(`当前生效代理：${effective}（来源：${proxySourceText(source)}）`);
+    } else if (source === "env") {
+      lines.push("当前生效：直连（环境变量要求直连）");
+    } else if (source === "invalid") {
+      lines.push("当前生效：直连（环境变量中的代理地址无效或不受支持）");
+    } else {
+      lines.push("当前生效：直连 Bing（未检测到环境变量或系统代理）");
+    }
+  }
+  if (status.bridgeActive === true) {
+    lines.push(
+      `当前 gaiacpp 搜索桥：运行中（${status.bridgeUsesProxy === true ? "正在使用代理" : "直连"}）`,
+    );
+  } else if (core === "gaiacpp") {
+    lines.push("当前 gaiacpp 搜索桥：未运行（gaiacpp 尚未就绪，或已被 GAIA_WEB_SEARCH_URL 接管）");
+  } else {
+    lines.push("当前内核：Pi；代理设置将在 gaiacpp 启动后生效。");
+  }
+  return lines;
+}
+
 export function App() {
   useEffect(() => {
     void initAgent();
@@ -435,6 +485,41 @@ export function App() {
           return;
         }
         await setApprovalMode(modeArg);
+        return;
+      }
+      case "proxy": {
+        const arg = args.trim();
+        const lower = arg.toLowerCase();
+        if (arg && lower !== "status") {
+          const status = rec(await call<unknown>("websearch_proxy_set", { proxy: arg }));
+          if (!status) {
+            appendSystem("无法读取代理状态。", "代理");
+            return;
+          }
+          const lines = describeProxy(status, activeCore.value);
+          if (status.bridgeUpdated === true) {
+            lines.push("已保存并立即应用到当前 gaiacpp web_search（无需重启 gaiacpp）。");
+          } else if (activeCore.value === "gaiacpp") {
+            lines.push("已保存；当前没有可更新的搜索桥，将在 gaiacpp 下次启动或 /reload 后生效。");
+          } else {
+            lines.push("已保存；切换到 gaiacpp 后生效。");
+          }
+          appendSystem(lines.join("\n"), "代理");
+          return;
+        }
+        const status = rec(await call<unknown>("websearch_proxy_get"));
+        if (!status) {
+          appendSystem("无法读取代理状态。", "代理");
+          return;
+        }
+        const lines = describeProxy(status, activeCore.value);
+        lines.push(
+          "用法：/proxy [status|auto|direct|<url>]\n" +
+            "  /proxy <url> — 设置 HTTP(S) 代理（如 127.0.0.1:7897 或 http://127.0.0.1:7897），立即生效\n" +
+            "  /proxy direct — 强制直连（不探测环境变量与系统代理）\n" +
+            "  /proxy auto — 自动检测（JIANPI_WEBSEARCH_PROXY → HTTPS_PROXY/HTTP_PROXY/ALL_PROXY → Windows 系统代理）",
+        );
+        appendSystem(lines.join("\n"), "代理");
         return;
       }
       case "set": {

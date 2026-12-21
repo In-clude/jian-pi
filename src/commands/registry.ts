@@ -67,6 +67,12 @@ const appCommands: CommandSpec[] = [
     source: "app",
   },
   {
+    name: "proxy",
+    summary: "查看/设置 gaiacpp web_search 代理",
+    args: "[status|auto|direct|<url>]",
+    source: "app",
+  },
+  {
     name: "browser",
     summary: "独立自动化浏览器（Phase 3）",
     args: "[launch|tabs|open <url>|stop|reset]",
@@ -131,6 +137,7 @@ export const GAIACPP_COMMANDS: readonly string[] = [
   "provider",
   "voice",
   "approval",
+  "proxy",
 ];
 
 export function commandSupportedByCore(name: string, core: CoreName): boolean {

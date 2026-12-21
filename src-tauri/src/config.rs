@@ -191,6 +191,23 @@ impl VoiceConfig {
     }
 }
 
+/// gaiacpp `web_search` 宿主搜索桥的代理设置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WebSearchConfig {
+    /// 空：自动检测（`JIANPI_WEBSEARCH_PROXY` → 标准代理环境变量 → Windows 系统代理）；
+    /// `direct`：强制直连；其余为显式的 HTTP(S) 代理地址。
+    pub proxy: String,
+}
+
+impl Default for WebSearchConfig {
+    fn default() -> Self {
+        Self {
+            proxy: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentConfig {
@@ -259,6 +276,7 @@ pub struct AppConfig {
     pub gaiacpp: GaiaCppConfig,
     pub agent: AgentConfig,
     pub voice: VoiceConfig,
+    pub web_search: WebSearchConfig,
     pub ui: UiConfig,
     pub system: SystemConfig,
 }
@@ -272,6 +290,7 @@ impl Default for AppConfig {
             gaiacpp: GaiaCppConfig::default(),
             agent: AgentConfig::default(),
             voice: VoiceConfig::default(),
+            web_search: WebSearchConfig::default(),
             ui: UiConfig::default(),
             system: SystemConfig::default(),
         }
@@ -499,6 +518,15 @@ mod tests {
         let mut bad = AppConfig::default();
         bad.core = "unknown".into();
         assert!(bad.normalize_core().is_err());
+    }
+
+    #[test]
+    fn web_search_proxy_defaults_to_auto_and_parses_custom_value() {
+        assert_eq!(AppConfig::default().web_search.proxy, "");
+        let parsed: AppConfig =
+            serde_json::from_str(r#"{"webSearch":{"proxy":"http://127.0.0.1:7897"}}"#)
+                .expect("webSearch config should parse");
+        assert_eq!(parsed.web_search.proxy, "http://127.0.0.1:7897");
     }
 
     #[test]

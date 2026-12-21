@@ -8,6 +8,7 @@
 //! - 没有代理时，直连 Bing 并把结果渲染成 gaiacpp 认识的 DuckDuckGo HTML 结构。
 
 use std::net::Ipv4Addr;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -37,7 +38,7 @@ struct Upstreams {
 pub struct SearchBridge {
     pub host: String,
     pub base_url: String,
-    pub uses_proxy: bool,
+    proxy_client: Arc<RwLock<Option<reqwest::Client>>>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -52,7 +53,8 @@ impl Drop for SearchBridge {
 }
 
 impl SearchBridge {
-    pub async fn start() -> Result<Self, String> {
+    pub async fn start(configured_proxy: &str) -> Result<Self, String> {
+        let resolved = resolve_proxy(configured_proxy);
         Self::start_with_config(
             Upstreams {
                 bing: vec![
@@ -64,9 +66,30 @@ impl SearchBridge {
                     DUCKDUCKGO_LITE_URL.to_string(),
                 ],
             },
-            detect_proxy(),
+            resolved.url,
         )
         .await
+    }
+
+    pub fn uses_proxy(&self) -> bool {
+        self.proxy_client
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// 在不重启 gaiacpp 的情况下切换代理；`proxy` 为已规范化的 HTTP(S) URL 或 None（直连）。
+    pub fn set_proxy(&self, proxy: Option<String>) -> Result<(), String> {
+        let new_client = match proxy.as_deref() {
+            Some(url) => Some(build_http_client(Some(url))?),
+            None => None,
+        };
+        let mut guard = self
+            .proxy_client
+            .write()
+            .map_err(|_| "web_search 代理状态暂不可用".to_string())?;
+        *guard = new_client;
+        Ok(())
     }
 
     /// 测试用入口：只配置 Bing 上游，不启用代理。
@@ -94,7 +117,7 @@ impl SearchBridge {
             .map_err(|e| format!("无法读取 web_search 搜索桥地址：{e}"))?
             .port();
         let direct = build_http_client(None)?;
-        let proxy_client = match proxy.as_deref() {
+        let initial_proxy = match proxy.as_deref() {
             Some(proxy) => match build_http_client(Some(proxy)) {
                 Ok(client) => Some(client),
                 Err(e) => {
@@ -104,7 +127,8 @@ impl SearchBridge {
             },
             None => None,
         };
-        let uses_proxy = proxy_client.is_some();
+        let proxy_client = Arc::new(RwLock::new(initial_proxy));
+        let task_proxy_client = Arc::clone(&proxy_client);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -113,7 +137,7 @@ impl SearchBridge {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
                             let direct = direct.clone();
-                            let proxy_client = proxy_client.clone();
+                            let proxy_client = Arc::clone(&task_proxy_client);
                             let upstreams = upstreams.clone();
                             tokio::spawn(async move {
                                 handle_connection(stream, direct, proxy_client, upstreams).await;
@@ -127,7 +151,7 @@ impl SearchBridge {
         Ok(Self {
             host: BRIDGE_HOST.to_string(),
             base_url: format!("http://{BRIDGE_HOST}:{port}/html/"),
-            uses_proxy,
+            proxy_client,
             shutdown: Some(shutdown_tx),
             task,
         })
@@ -154,6 +178,49 @@ fn is_direct_proxy_setting(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "direct" | "off" | "none" | "false" | "0"
     )
+}
+
+fn validate_proxy_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("代理地址格式错误：{e}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("仅支持 HTTP(S) 代理，不支持 SOCKS".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("代理地址缺少主机名".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("不支持在代理地址中内嵌账号或密码".into());
+    }
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("代理地址只能是 http://主机:端口，不能带路径、查询参数或片段".into());
+    }
+    reqwest::Proxy::all(url).map_err(|e| format!("无效的代理地址：{e}"))?;
+    Ok(())
+}
+
+/// 解析 `/proxy` 的输入：`auto` 清空为自动检测，`direct`/`off`/`none` 强制直连，
+/// 其余按 HTTP(S) 代理地址规范化并校验。
+pub fn parse_proxy_setting(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "代理地址不能为空；使用 /proxy auto 恢复自动检测，/proxy direct 强制直连".into(),
+        );
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auto" | "default" | "reset") {
+        return Ok(String::new());
+    }
+    if is_direct_proxy_setting(trimmed) {
+        return Ok("direct".into());
+    }
+    let Some(url) = normalize_proxy_url(trimmed) else {
+        return Err(format!(
+            "不支持的代理地址：{trimmed}；仅支持 http:// 或 https:// 代理（不支持 SOCKS）"
+        ));
+    };
+    validate_proxy_url(&url)?;
+    Ok(url)
 }
 
 fn normalize_proxy_url(raw: &str) -> Option<String> {
@@ -203,6 +270,24 @@ fn proxy_from_server_setting(raw: &str) -> Option<String> {
     normalize_proxy_url(https.or(http)?)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyResolution {
+    pub url: Option<String>,
+    /// "config" | "direct" | "env" | "system" | "none" | "invalid"
+    pub source: &'static str,
+}
+
+pub fn proxy_mode(configured: &str) -> &'static str {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        "auto"
+    } else if is_direct_proxy_setting(trimmed) {
+        "direct"
+    } else {
+        "custom"
+    }
+}
+
 #[cfg(windows)]
 fn windows_system_proxy() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -223,16 +308,48 @@ fn windows_system_proxy() -> Option<String> {
     proxy_from_server_setting(&server)
 }
 
-/// `JIANPI_WEBSEARCH_PROXY` 显式优先（设为 direct/off/none 可强制直连）；
+/// `/proxy` 保存的配置优先（`direct` 强制直连，空值则自动检测）；
+/// 自动检测时 `JIANPI_WEBSEARCH_PROXY` 显式优先（设为 direct/off/none 可强制直连）；
 /// 其次是标准环境变量；最后是 Windows 系统代理（互联网设置里的“使用代理服务器”）。
-fn detect_proxy() -> Option<String> {
+pub fn resolve_proxy(configured: &str) -> ProxyResolution {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        if is_direct_proxy_setting(configured) {
+            return ProxyResolution {
+                url: None,
+                source: "direct",
+            };
+        }
+        return match normalize_proxy_url(configured) {
+            Some(url) => ProxyResolution {
+                url: Some(url),
+                source: "config",
+            },
+            None => ProxyResolution {
+                url: None,
+                source: "invalid",
+            },
+        };
+    }
     if let Ok(explicit) = std::env::var("JIANPI_WEBSEARCH_PROXY") {
         let explicit = explicit.trim();
         if !explicit.is_empty() {
             if is_direct_proxy_setting(explicit) {
-                return None;
+                return ProxyResolution {
+                    url: None,
+                    source: "env",
+                };
             }
-            return normalize_proxy_url(explicit);
+            return match normalize_proxy_url(explicit) {
+                Some(url) => ProxyResolution {
+                    url: Some(url),
+                    source: "env",
+                },
+                None => ProxyResolution {
+                    url: None,
+                    source: "invalid",
+                },
+            };
         }
     }
     for name in [
@@ -249,17 +366,25 @@ fn detect_proxy() -> Option<String> {
                 continue;
             }
             if let Some(proxy) = normalize_proxy_url(value) {
-                return Some(proxy);
+                return ProxyResolution {
+                    url: Some(proxy),
+                    source: "env",
+                };
             }
         }
     }
     #[cfg(windows)]
     {
-        return windows_system_proxy();
+        if let Some(proxy) = windows_system_proxy() {
+            return ProxyResolution {
+                url: Some(proxy),
+                source: "system",
+            };
+        }
     }
-    #[cfg(not(windows))]
-    {
-        None
+    ProxyResolution {
+        url: None,
+        source: "none",
     }
 }
 
@@ -281,7 +406,7 @@ pub fn allowed_hosts_env(existing: Option<&str>, host: &str) -> String {
 async fn handle_connection(
     mut stream: TcpStream,
     direct: reqwest::Client,
-    proxy_client: Option<reqwest::Client>,
+    proxy_client: Arc<RwLock<Option<reqwest::Client>>>,
     upstreams: Upstreams,
 ) {
     let (method, target, _headers, body) = match read_http_request(&mut stream).await {
@@ -307,7 +432,8 @@ async fn handle_connection(
         .await;
         return;
     };
-    match search_html(&direct, proxy_client.as_ref(), &upstreams, &query).await {
+    let active_proxy = proxy_client.read().ok().and_then(|guard| guard.clone());
+    match search_html(&direct, active_proxy.as_ref(), &upstreams, &query).await {
         Ok(html) => {
             let _ = write_response(&mut stream, 200, "OK", &html).await;
         }
@@ -923,6 +1049,34 @@ mod tests {
         assert!(is_direct_proxy_setting(" Direct "));
     }
 
+    #[test]
+    fn parses_proxy_command_values_for_auto_direct_and_urls() {
+        assert_eq!(parse_proxy_setting("auto").unwrap(), "");
+        assert_eq!(parse_proxy_setting(" RESET ").unwrap(), "");
+        assert_eq!(parse_proxy_setting("direct").unwrap(), "direct");
+        assert_eq!(parse_proxy_setting("off").unwrap(), "direct");
+        assert_eq!(parse_proxy_setting("none").unwrap(), "direct");
+        assert_eq!(
+            parse_proxy_setting("127.0.0.1:7897").unwrap(),
+            "http://127.0.0.1:7897"
+        );
+        assert_eq!(
+            parse_proxy_setting("http://127.0.0.1:7897").unwrap(),
+            "http://127.0.0.1:7897"
+        );
+        assert_eq!(
+            parse_proxy_setting("https://proxy.example:8443").unwrap(),
+            "https://proxy.example:8443"
+        );
+        assert!(parse_proxy_setting("").is_err());
+        assert!(parse_proxy_setting("socks5://127.0.0.1:1080").is_err());
+        assert!(parse_proxy_setting("http://user:pass@127.0.0.1:7897").is_err());
+        assert!(parse_proxy_setting("http://127.0.0.1:7897/foo").is_err());
+        assert_eq!(proxy_mode(""), "auto");
+        assert_eq!(proxy_mode("direct"), "direct");
+        assert_eq!(proxy_mode("http://127.0.0.1:7897"), "custom");
+    }
+
     const DDG_FIXTURE: &str = "<html><body><div class=\"result\">\
 <a class=\"result__a\" href=\"https://example.com/ddg\">DDG result</a>\
 <a class=\"result__snippet\">DDG snippet</a></div></body></html>";
@@ -970,7 +1124,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(bridge.uses_proxy);
+        assert!(bridge.uses_proxy());
         let host_port = bridge
             .base_url
             .strip_prefix("http://")
@@ -994,6 +1148,79 @@ mod tests {
             "response was {text}"
         );
         assert!(text.contains("DDG snippet"), "response was {text}");
+        proxy_task.abort();
+    }
+
+    async fn post_bridge_form(base_url: &str, body: &str) -> String {
+        let host_port = base_url
+            .strip_prefix("http://")
+            .expect("bridge base URL should use http")
+            .trim_end_matches("/html/")
+            .to_string();
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let request = format!(
+            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    /// 已经运行中的搜索桥收到新代理设置后立即生效，不需要重启 gaiacpp。
+    #[tokio::test]
+    async fn bridge_set_proxy_updates_live_bridge_without_restart() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok((method, target, _headers, _body)) =
+                        read_http_request(&mut stream).await
+                    else {
+                        return;
+                    };
+                    let ok = method == "GET"
+                        && target.starts_with("http://ddg.invalid/html/?q=bridge+test");
+                    let (status, body) = if ok {
+                        ("200 OK", DDG_FIXTURE)
+                    } else {
+                        ("400 Bad Request", "unexpected proxy request")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let bridge = SearchBridge::start_with_config(
+            Upstreams {
+                bing: Vec::new(),
+                duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!bridge.uses_proxy());
+        bridge
+            .set_proxy(Some(format!("http://{proxy_addr}")))
+            .unwrap();
+        assert!(bridge.uses_proxy());
+        let text = post_bridge_form(&bridge.base_url, "q=bridge+test&b=").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(text.contains("DDG snippet"), "response was {text}");
+        bridge.set_proxy(None).unwrap();
+        assert!(!bridge.uses_proxy());
         proxy_task.abort();
     }
 
@@ -1301,7 +1528,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(bridge.uses_proxy);
+        assert!(bridge.uses_proxy());
         let payload = run_gaiacpp_tool_route(&bin, &bridge, "macau weather").await;
         assert_eq!(payload["tool"], "web_search");
         assert_eq!(payload["result"]["status"], "success");

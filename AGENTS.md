@@ -78,6 +78,10 @@ npm run tauri dev
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml
 
+# 每次修改后的编译验证：Tauri release 构建（可跳过 NSIS 打包）
+$env:RUSTFLAGS = "--remap-path-prefix=${env:USERPROFILE}\.cargo=C:\cargo"
+npm run tauri build -- --no-bundle
+
 # 发布（含 NSIS、代码签名，并同步 release/）
 # 必须先映射 Cargo 依赖源码路径，否则构建账户用户名会被嵌进 exe
 $env:RUSTFLAGS = "--remap-path-prefix=${env:USERPROFILE}\.cargo=C:\cargo"
@@ -92,6 +96,8 @@ npm run release
 - 单独执行 `npm run tauri build` 时，Tauri 打包后会还原未签名的独立主程序；需要已签名主程序时必须用 `npm run release`
 
 **发布构建必须做路径重映射**：Rust 依赖会把编译时的源码绝对路径写进 exe（如 panic 位置），直接发布会泄露构建账户的 Windows 用户名。`RUSTFLAGS` 仅对当前 PowerShell 会话有效，若已有其他 flags 用空格追加，不要覆盖；`C:\cargo` 只是写入二进制的通用前缀，不需要真实存在。改完 `RUSTFLAGS` 后用 `cargo clean --release` 确保依赖重新编译；`npm run release` 及其打包、签名步骤会继承该环境变量。仅 `strip` 不能去掉这些字符串，发布时也不要用 `npm run tauri build` 替代 `npm run release`。
+
+**每次修改后的编译验证必须包含 Tauri release 构建**：按上面的命令执行 `npm run tauri build -- --no-bundle`，成功生成 `src-tauri/target/release/jian-pi.exe` 才算验证通过；仅 `cargo check` / `cargo test` 不算。NSIS 打包可以不做，只有正式发布时才执行 `npm run release`。构建产物若因 DSH 沙箱继承 Low 完整性，需用 `icacls src-tauri\target\release\jian-pi.exe /setintegritylevel M` 恢复 Medium；同步到 `release/` 的产物同样处理。
 
 发布后确认 `release/jian-pi.exe` 不再包含 `${env:USERPROFILE}\.cargo`，且包含替换后的 `C:\cargo\registry\src`；安装包必须由重新构建后的主程序生成。
 
@@ -111,7 +117,7 @@ npm run tauri dev
 - 包镜像：`src-tauri/.cargo/config.toml` 使用 rsproxy；不要随意删除
 - 前端端口固定 5173；启动前若被占用，先结束监听进程
 - `dist/`、`node_modules/`、`src-tauri/target/`、`.data/`、`.scratch/` 都是本地产物，不要提交
-- DSH 的 workspace 会给文件打 Low 完整性标签；`release.mjs` 会把发布产物设为 Medium 完整性并解除 `Zone.Identifier`，应用解压/复用内置 gaiacpp 时也会把托管 exe 设为 Medium，避免 gaiacpp 的 Git Bash 在 Low 令牌下因 MSYS2 命名空间冲突而启动失败（`NtCreateDirectoryObject ... 0xC0000022`）；`npm run tauri dev` 通过 `scripts/tauri.mjs` 在启动前把 `target/debug` 设为 Medium，应用启动检测到 Low 时会在对话中提示
+- DSH 的 workspace 会给文件打 Low 完整性标签；`release.mjs` 会把发布产物设为 Medium 完整性并解除 `Zone.Identifier`，应用解压/复用内置 gaiacpp 时也会把托管 exe 设为 Medium，避免 gaiacpp 的 Git Bash 在 Low 令牌下因 MSYS2 命名空间冲突而启动失败（`NtCreateDirectoryObject ... 0xC0000022`）；`npm run tauri dev` 通过 `scripts/tauri.mjs` 在启动前把 `target/debug` 设为 Medium，应用启动检测到 Low 时会在对话中提示；用 `--no-bundle` 构建出的 `src-tauri/target/release/jian-pi.exe` 若为 Low，需用 `icacls ... /setintegritylevel M` 恢复 Medium
 
 **DPI / 窗口尺寸**：Tauri 的 `set_size` 在本机高 DPI 下不可靠。窗口尺寸由前端上报 `devicePixelRatio`，Rust 命令 `ui_set_scale` 用 Win32 设置外框。不要删除或绕过这条链路。
 
@@ -151,9 +157,10 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
 - stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
 - 审批：`gaiacpp.approvalMode` 默认 `manual`，宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批。`/approval auto`（或标题栏审批标签）把模式写回配置并立即自动允许当前待审批项，之后新的 `needs_confirmation` 直接回执 `allow`、发 `approval_resolved(reason=auto)`；`/approval manual` 切回逐次审批。`/approval` 属于 gaiacpp 开放命令，Pi 下说明仅 gaiacpp 可用
-- `web_search`：gaiacpp 0.28.0 只请求 DuckDuckGo HTML，连接失败也不会回退；宿主在专用回环地址 `127.66.66.66` 启动本地搜索桥，通过子进程环境 `GAIA_WEB_SEARCH_URL` 与 `GAIA_WEB_ALLOWED_HOSTS` 注入（已有的 ALLOWED_HOSTS 保留）；宿主环境已显式设置非空 `GAIA_WEB_SEARCH_URL` 时不启动搜索桥。搜索桥随 gaiacpp 进程启停。代理优先级：`JIANPI_WEBSEARCH_PROXY`（`direct`/`off`/`none` 强制直连）→ `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理；有代理时所有出站搜索只走该 HTTP(S) 代理（先经代理转发 DuckDuckGo HTML，失败再经代理用 Bing），无代理时直连 Bing 并转成 DuckDuckGo HTML；不支持 SOCKS
+- `web_search`：gaiacpp 0.28.0 只请求 DuckDuckGo HTML，连接失败也不会回退；宿主在专用回环地址 `127.66.66.66` 启动本地搜索桥，通过子进程环境 `GAIA_WEB_SEARCH_URL` 与 `GAIA_WEB_ALLOWED_HOSTS` 注入（已有的 ALLOWED_HOSTS 保留）；宿主环境已显式设置非空 `GAIA_WEB_SEARCH_URL` 时不启动搜索桥。搜索桥随 gaiacpp 进程启停。代理优先级：`webSearch.proxy`（由 `/proxy` 设置：空值自动检测、`direct` 强制直连、HTTP(S) URL 指定代理）→ 自动检测时的 `JIANPI_WEBSEARCH_PROXY`（`direct`/`off`/`none` 强制直连）→ `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理；有代理时所有出站搜索只走该 HTTP(S) 代理（先经代理转发 DuckDuckGo HTML，失败再经代理用 Bing），无代理时直连 Bing 并转成 DuckDuckGo HTML；不支持 SOCKS，代理 URL 不能内嵌账号密码或带路径
+- `/proxy`：`/proxy` 或 `/proxy status` 查看当前配置、生效代理及搜索桥状态；`/proxy <url>`（如 `/proxy 127.0.0.1:7897` 或 `/proxy http://127.0.0.1:7897`）设置 HTTP(S) 代理并立即更新运行中的搜索桥（无需重启 gaiacpp）；`/proxy direct` 强制直连；`/proxy auto` 恢复自动检测。gaiacpp 未运行或处于 Pi 内核时只保存配置，待 gaiacpp 启动/重载后生效。对应宿主命令 `websearch_proxy_get` / `websearch_proxy_set`
 - 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
-- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/approval`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
 - 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
 
 ### 语音（Phase 2，宿主侧能力，两种内核通用）
@@ -203,11 +210,12 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 1. `npm run typecheck` 通过
 2. `npm test` 通过（涉及解析/命令时）
 3. `cargo check --manifest-path src-tauri/Cargo.toml` 通过（涉及 Rust）
-4. 开发模式实际启动，能打开窗口、当前内核状态为“就绪”（默认 gaiacpp 为“就绪”；验证 Pi 时切到 Pi）
-5. 改动的命令/按钮实际点过或调用过，而不是只看编译通过
-6. 涉及发布时，`npm run release` 成功并记录安装包大小
-7. 行为/命令/限制变化时同步更新 `README.md`；架构或协作规则变化时同步本文件
-8. 最终回复说明：改了什么、验证了什么、还有什么没验证
+4. 每次修改后必须完成 Tauri release 构建验证：按第 4 节设置 `RUSTFLAGS` 后执行 `npm run tauri build -- --no-bundle` 成功（NSIS 打包可以不做）
+5. 开发模式实际启动，能打开窗口、当前内核状态为“就绪”（默认 gaiacpp 为“就绪”；验证 Pi 时切到 Pi）
+6. 改动的命令/按钮实际点过或调用过，而不是只看编译通过
+7. 涉及发布时，`npm run release` 成功并记录安装包大小
+8. 行为/命令/限制变化时同步更新 `README.md`；架构或协作规则变化时同步本文件
+9. 最终回复说明：改了什么、验证了什么、还有什么没验证
 
 ## 11. 分阶段范围
 
