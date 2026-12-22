@@ -9,7 +9,7 @@
 
 简 Pi（JianPi）是一个 Windows 桌面 AI Agent：
 
-- **双内核，都可选但都不可修改**：默认是 `gaiacpp`（amd/gaia 的 C++17 agent core，`--stdio` JSONL 子进程，
+- **双内核，都可选但都不可修改**：默认是 `gaiacpp`（amd/gaia 的 C++17 agent core，由宿主启动 loopback HTTP+SSE sidecar，
   内置 v0.28.0 Windows 二进制并嵌入主程序）；Pi（`@earendil-works/pi-coding-agent`，RPC 子进程）保留为可选内核。
   两者只通过线协议接入，不 fork/patch 上游源码
 - **Tauri 2 + Preact** 提供单窗口界面
@@ -31,7 +31,7 @@
 7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
 8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
 9. **gaiacpp 默认手动审批，自动模式由用户显式开启**：`gaiacpp.approvalMode` 默认 `manual`；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。`manual` 模式下 `needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）；用户通过 `/approval auto` 或标题栏审批标签显式切到 `auto` 后，宿主自动回执 `allow` 并记录 `approval_resolved(reason=auto)`，切回 `manual` 立即恢复逐次审批。
-10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，首版只恢复前端持久化的显示历史；gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
+10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，前端只持久化显示历史，并在 sidecar 每轮请求中回传 user/assistant 文本上下文（不含工具/思考/审批细节）；sidecar session ID 仅在进程内有效，不承诺内部状态跨应用重启。gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
 
 ## 3. 技术栈与目录
 
@@ -52,7 +52,7 @@
 | `src/commands/` | 命令解析、注册表、测试 |
 | `src/components/` | Header、Transcript、Composer、Orb、KeyPrompt |
 | `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
-| `src-tauri/src/gaiacpp.rs` | gaiacpp `--stdio` 子进程、JSONL、审批/超时、取消、进程监督 |
+| `src-tauri/src/gaiacpp.rs` | gaiacpp daemon sidecar 子进程、loopback HTTP+SSE、审批/超时、取消、进程监督 |
 | `src-tauri/src/voice.rs` | DeepSeek 在线 ASR/TTS 客户端、探针、语音配置状态 |
 | `src-tauri/resources/gaiacpp.exe` | 内置 gaiacpp v0.28.0 Windows x64 二进制（`include_bytes!` 嵌入主程序，MIT） |
 | `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
@@ -148,14 +148,17 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 修改 Pi 协议相关代码后，至少验证一次真实的 `agent_start` + `get_state` + 一条命令响应。
 
-### gaiacpp `--stdio`
+### gaiacpp daemon sidecar（HTTP+SSE）
 
-- 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（显式清空则不传）。`baseUrl` 必须以 `/v1` 结尾；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 启动：宿主直接启动 `gaiacpp --host 127.0.0.1 --port <随机空闲端口> --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（用于 sidecar 默认值）。sidecar 模式不可传 stdio 专用 `--api-key-env`，provider key 必须由宿主设置到子进程环境 `GAIA_API_KEY`。baseUrl 必须以 `/v1` 结尾；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
+- 认证与绑定：sidecar 只能 bind `127.0.0.1`，端口启动时由 OS 分配；宿主生成随机 token 并通过 `GAIA_GAIA_SIDECAR_TOKEN` 子进程环境传入，token 只存运行时内存，不进入参数/配置/日志；provider key 通过 `GAIA_API_KEY` 子进程环境传入，sidecar 模式不可使用 `--api-key-env`。HTTP 客户端拒绝重定向，路由使用固定 loopback 地址，不受代理环境影响；启动必须通过 `/health` 与 `/v1/gaia/version` 探测并校验二进制版本/API contract
+- 请求：`POST /v1/gaia/query`，每轮新 UUID `run_id`，复用进程内 UUID `session_id`，传入前端提供的 `context`（只包含 user/assistant 文本块）、`reasoning:true` 与逐轮 `reasoning_effort`；SSE 的 `data:` JSON 映射为统一 `agent:gaiacpp-event`。每行上限 8 MiB；`: keepalive`/未知 SSE 行忽略，要求每个请求有 `final` 或 `error` 终结事件
+- 控制：运行中 `POST .../{run_id}/followup` 支持 steer/follow，`.../cancel` 中止；审批通过 `.../{run_id}/tool_decision` 回执，审批事件的 run_id 必须与当前 run 一致。宿主保留 5 分钟人工审批超时、auto 显式允许、最终事件/退出清理；每条审批记录关联 run_id
+- 会话：`/new` 生成新 session_id；不调用 Pi `get_messages`，也不重放工具操作。前端只持久化展示历史，提交时将用户/助手正文作为上下文；思考、审批与工具内容不发送。重启后前端上下文可恢复，sidecar 内部 session 状态不会跨进程重启恢复
+- 兼容桥：OpenCode `x-opencode-session` 代理与 `web_search` 搜索桥随 gaiacpp 子进程生命周期创建/释放；API Key 只注入子进程环境
 - 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`，并把 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`（启动前自动创建，配合 `--allow-dir` 让 bash/脚本可写临时目录）；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
 - 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.0 二进制在首次使用时从主程序解压到托管路径，不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
-- stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
 - provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
-- stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
 - 审批：`gaiacpp.approvalMode` 默认 `manual`，宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批。`/approval auto`（或标题栏审批标签）把模式写回配置并立即自动允许当前待审批项，之后新的 `needs_confirmation` 直接回执 `allow`、发 `approval_resolved(reason=auto)`；`/approval manual` 切回逐次审批。`/approval` 属于 gaiacpp 开放命令，Pi 下说明仅 gaiacpp 可用
 - `web_search`：gaiacpp 0.28.0 只请求 DuckDuckGo HTML，连接失败也不会回退；宿主在专用回环地址 `127.66.66.66` 启动本地搜索桥，通过子进程环境 `GAIA_WEB_SEARCH_URL` 与 `GAIA_WEB_ALLOWED_HOSTS` 注入（已有的 ALLOWED_HOSTS 保留）；宿主环境已显式设置非空 `GAIA_WEB_SEARCH_URL` 时不启动搜索桥。搜索桥随 gaiacpp 进程启停。代理优先级：`webSearch.proxy`（由 `/proxy` 设置：空值自动检测、`direct` 强制直连、HTTP(S) URL 指定代理）→ 自动检测时的 `JIANPI_WEBSEARCH_PROXY`（`direct`/`off`/`none` 强制直连）→ `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理；有代理时所有出站搜索只走该 HTTP(S) 代理（先经代理转发 DuckDuckGo HTML，失败再经代理用 Bing），无代理时直连 Bing 并转成 DuckDuckGo HTML；不支持 SOCKS，代理 URL 不能内嵌账号密码或带路径
 - `/proxy`：`/proxy` 或 `/proxy status` 查看当前配置、生效代理及搜索桥状态；`/proxy <url>`（如 `/proxy 127.0.0.1:7897` 或 `/proxy http://127.0.0.1:7897`）设置 HTTP(S) 代理并立即更新运行中的搜索桥（无需重启 gaiacpp）；`/proxy direct` 强制直连；`/proxy auto` 恢复自动检测。gaiacpp 未运行或处于 Pi 内核时只保存配置，待 gaiacpp 启动/重载后生效。对应宿主命令 `websearch_proxy_get` / `websearch_proxy_set`
@@ -220,7 +223,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 ## 11. 分阶段范围
 
 - **Phase 0/1（当前基础）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
-- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（`--stdio` JSONL）为默认内核，已完成协议、审批、宿主、前端适配并内置 v0.28.0 二进制；Pi RPC 路径保留为可选内核，不删除；不启用 daemon sidecar、不自动迁移旧会话。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
+- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（loopback HTTP+SSE sidecar）为默认内核，内置 v0.28.0 二进制；宿主直接启动 sidecar，不依赖外部 GAIA daemon；Pi RPC 路径保留为可选内核，不删除。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
 - **Phase 2（已完成）**：DeepSeek 在线 ASR/TTS（`/v1/tools/asr`、`/v1/tools/tts`）、圆球四态（idle/listening/thinking/speaking）、`/voice` 语音开关/音色/自动朗读/探针；不做本地/系统 TTS 回退
 - **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）

@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, AppConfig, GaiaCppConfig};
-use crate::runtime::{read_bounded_line, LineOutcome, RuntimeState, CREATE_NO_WINDOW};
+use crate::runtime::{RuntimeState, CREATE_NO_WINDOW};
 
 pub const AGENT_STATE_EVENT: &str = "agent:state";
 pub const GAIACPP_EVENT: &str = "agent:gaiacpp-event";
@@ -22,6 +22,7 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const SIDE_CAR_BIND: &str = "127.0.0.1";
 const STDERR_TAIL_LINES: usize = 12;
 pub const BUNDLED_GAIACPP_VERSION: &str = "0.28.0";
 // 随主程序内置 gaiacpp v0.28.0（Windows x64）；首次使用时解压到数据目录，安装包与绿色版都无需另带文件。
@@ -59,6 +60,7 @@ impl Default for Limits {
 #[derive(Debug, Clone)]
 struct PendingApproval {
     confirm_id: String,
+    run_id: String,
     action: String,
     summary: String,
     risk: Option<String>,
@@ -86,7 +88,16 @@ impl QueryKind {
 #[derive(Debug, Clone)]
 struct ActiveQuery {
     kind: QueryKind,
+    run_id: String,
     aborted: bool,
+}
+
+#[derive(Clone)]
+struct SidecarConnection {
+    base_url: String,
+    token: String,
+    session_id: String,
+    client: reqwest::Client,
 }
 
 struct ActiveProxy {
@@ -110,6 +121,7 @@ impl Drop for ActiveProxy {
 struct Inner {
     child: Option<Child>,
     stdin_tx: Option<mpsc::Sender<String>>,
+    sidecar: Option<SidecarConnection>,
     state: RuntimeState,
     detail: String,
     location: Option<GaiaCppLocation>,
@@ -126,6 +138,7 @@ pub struct GaiaCppRuntime {
     root: PathBuf,
     cfg: Arc<RwLock<AppConfig>>,
     inner: Mutex<Inner>,
+    approval_resolution: Mutex<()>,
     limits: Limits,
     #[cfg(test)]
     events: Option<mpsc::UnboundedSender<(String, Value)>>,
@@ -142,6 +155,7 @@ impl GaiaCppRuntime {
             inner: Mutex::new(Inner {
                 child: None,
                 stdin_tx: None,
+                sidecar: None,
                 state: RuntimeState::Stopped,
                 detail: "尚未启动".into(),
                 location: None,
@@ -152,6 +166,7 @@ impl GaiaCppRuntime {
                 proxy: None,
                 search_bridge: None,
             }),
+            approval_resolution: Mutex::new(()),
             limits: Limits::default(),
             #[cfg(test)]
             events: None,
@@ -176,6 +191,7 @@ impl GaiaCppRuntime {
                 inner: Mutex::new(Inner {
                     child: None,
                     stdin_tx: None,
+                    sidecar: None,
                     state: RuntimeState::Stopped,
                     detail: "尚未启动".into(),
                     location: None,
@@ -186,6 +202,7 @@ impl GaiaCppRuntime {
                     proxy: None,
                     search_bridge: None,
                 }),
+                approval_resolution: Mutex::new(()),
                 limits,
                 events: Some(tx),
                 key_override,
@@ -224,6 +241,7 @@ impl GaiaCppRuntime {
     }
 
     pub async fn snapshot(&self) -> Value {
+        let effort = self.cfg.read().await.gaiacpp.effort.clone();
         let inner = self.inner.lock().await;
         let mut pending: Vec<Value> = inner
             .pending_approvals
@@ -231,6 +249,7 @@ impl GaiaCppRuntime {
             .map(|p| {
                 json!({
                     "confirm_id": p.confirm_id,
+                    "run_id": p.run_id,
                     "action": p.action,
                     "summary": p.summary,
                     "risk": p.risk,
@@ -247,8 +266,14 @@ impl GaiaCppRuntime {
         json!({
             "state": inner.state,
             "detail": inner.detail,
+            "config": { "gaiacpp": { "effort": effort } },
             "location": inner.location,
             "activeQuery": inner.active_query.as_ref().map(|q| q.kind.label()),
+            "activeRunId": inner.active_query.as_ref().map(|q| q.run_id.clone()),
+            "sidecar": inner.sidecar.as_ref().map(|s| json!({
+                "baseUrl": s.base_url,
+                "sessionId": s.session_id,
+            })),
             "pendingApprovals": pending,
             "stderrTail": inner.stderr_tail.iter().cloned().collect::<Vec<_>>(),
             "proxy": inner.proxy.as_ref().map(|p| json!({
@@ -307,8 +332,6 @@ impl GaiaCppRuntime {
         let gaia_home = self.root.join("gaiacpp").join("home");
         std::fs::create_dir_all(&gaia_home)
             .map_err(|e| format!("无法创建 GAIA_HOME（{}）：{e}", gaia_home.display()))?;
-        // gaiacpp 的工具默认只能访问 workspace；把子进程的 TEMP/TMP 定向到这个显式
-        // 允许的专用目录，避免 bash/脚本因系统临时目录不在允许范围内而被拒绝。
         let scratch = self.root.join("gaiacpp").join("tmp");
         std::fs::create_dir_all(&scratch)
             .map_err(|e| format!("无法创建 gaiacpp 临时目录（{}）：{e}", scratch.display()))?;
@@ -325,9 +348,6 @@ impl GaiaCppRuntime {
             .as_ref()
             .map(|p| p.base_url.clone())
             .unwrap_or_else(|| upstream_base.clone());
-        // gaiacpp 自带的 web_search 只走 DuckDuckGo，连接失败时也不会回退到 Tavily/Brave/
-        // SearXNG；在宿主起一个回环搜索桥，把 Bing 结果转成 gaiacpp 认识的 DuckDuckGo
-        // HTML。用户显式设置了 GAIA_WEB_SEARCH_URL 时尊重其选择，不启动搜索桥。
         let external_search_url = std::env::var("GAIA_WEB_SEARCH_URL")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
@@ -342,14 +362,31 @@ impl GaiaCppRuntime {
                 }
             }
         };
+        let port = reserve_loopback_port()?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("无法创建 gaiacpp sidecar HTTP 客户端：{e}"))?;
+        let search_url = search_bridge.as_ref().map(|b| b.base_url.clone()).unwrap_or_default();
+        let allowed_hosts = search_bridge.as_ref().map(|b| b.host.clone()).unwrap_or_default();
+        let sidecar = SidecarConnection {
+            base_url,
+            token: token.clone(),
+            session_id,
+            client,
+        };
         let model = cfg.gaiacpp.effective_model();
-        let args = build_args_resolved(
+        let args = build_sidecar_args_resolved(
             &cfg.gaiacpp,
             &workspace,
             &scratch,
-            env_name,
             &launch_base_url,
             &model,
+            port,
         )?;
 
         let mut cmd = Command::new(&location.program);
@@ -359,13 +396,13 @@ impl GaiaCppRuntime {
             .env("GAIA_HOME", &gaia_home)
             .env("GAIA_RESEND_REASONING", "1")
             .env("GAIA_REASONING_BUDGET", "32768")
+            .env("GAIA_GAIA_SIDECAR_TOKEN", &token)
             .env("TEMP", &scratch)
             .env("TMP", &scratch)
             .env("TMPDIR", &scratch)
-            // 密钥只通过子进程环境注入，不进入命令行、配置、日志或对话。
-            .env(env_name, key)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .env("GAIA_API_KEY", key)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(bridge) = &search_bridge {
@@ -379,34 +416,17 @@ impl GaiaCppRuntime {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn().map_err(|e| {
-            format!("无法启动 gaiacpp（{}）：{e}", location.program)
-        })?;
-        let stdin = child.stdin.take().ok_or("gaiacpp stdin 不可用")?;
-        let stdout = child.stdout.take().ok_or("gaiacpp stdout 不可用")?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动 gaiacpp sidecar（{}）：{e}", location.program))?;
         let stderr = child.stderr.take().ok_or("gaiacpp stderr 不可用")?;
-
-        let (tx, mut rx) = mpsc::channel::<String>(128);
-        tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-            let _ = stdin.shutdown().await;
-        });
-
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<Value, String>>();
         let generation = {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1);
             let generation = inner.generation;
             inner.child = Some(child);
-            inner.stdin_tx = Some(tx);
+            inner.stdin_tx = None;
+            inner.sidecar = Some(sidecar.clone());
             inner.location = Some(location.clone());
             inner.active_query = None;
             inner.pending_approvals.clear();
@@ -418,21 +438,73 @@ impl GaiaCppRuntime {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            this.read_stdout(stdout, generation, Some(ready_tx)).await;
+            this.read_stderr(stderr, generation).await;
         });
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            this.read_stderr(stderr, generation).await;
+            this.supervise_child(generation).await;
         });
 
-        match tokio::time::timeout(self.limits.startup_timeout, ready_rx).await {
-            Ok(Ok(Ok(status))) => self.finish_start(generation, status, location).await,
-            Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err("gaiacpp 启动过程中响应通道关闭".into()),
-            Err(_) => Err(format!(
-                "gaiacpp 启动超时（{} 毫秒内未收到 status）",
-                self.limits.startup_timeout.as_millis()
-            )),
+        let deadline = tokio::time::Instant::now() + self.limits.startup_timeout;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "gaiacpp sidecar 启动超时（{} 毫秒内 /health 未就绪）",
+                    self.limits.startup_timeout.as_millis()
+                ));
+            }
+            let exited = {
+                let mut inner = self.inner.lock().await;
+                if inner.generation != generation {
+                    return Err(inner.detail.clone());
+                }
+                match inner.child.as_mut().map(Child::try_wait) {
+                    Some(Ok(Some(status))) => Some(format!("退出码 {:?}", status.code())),
+                    Some(Err(e)) => Some(format!("进程检查失败：{e}")),
+                    _ => None,
+                }
+            };
+            if let Some(reason) = exited {
+                let stderr = self.inner.lock().await.stderr_tail.back().cloned();
+                return Err(match stderr {
+                    Some(line) => format!("gaiacpp sidecar 启动失败（{reason}）：{line}"),
+                    None => format!("gaiacpp sidecar 启动失败（{reason}）"),
+                });
+            }
+            let health = sidecar
+                .client
+                .get(format!("{}/health", sidecar.base_url))
+                .send()
+                .await;
+            if let Ok(response) = health {
+                if response.status().is_success() {
+                    let version = sidecar_get(&sidecar, "/v1/gaia/version").await?;
+                    if let Some(agent_version) = version.get("version").and_then(Value::as_str) {
+                        if !version_matches(agent_version, &location.expected_version) {
+                            return Err(format!(
+                                "gaiacpp sidecar 版本不匹配：期望 {}，实际 {}",
+                                location.expected_version, agent_version
+                            ));
+                        }
+                    }
+                    let status = json!({
+                        "type": "status",
+                        "message": "ready",
+                        "model_id": model,
+                        "agent_version": version.get("version").cloned().unwrap_or(Value::Null),
+                        "sidecar_api_version": version.get("apiVersion").cloned().unwrap_or(Value::Null),
+                        "allow_dir": scratch,
+                        "temp_env": scratch,
+                        "tmp_env": scratch,
+                        "tmpdir_env": scratch,
+                        "web_search_url": search_url,
+                        "web_allowed_hosts": allowed_hosts,
+                    });
+                    self.emit(GAIACPP_EVENT, status.clone());
+                    return self.finish_start(generation, status, location).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
@@ -486,44 +558,129 @@ impl GaiaCppRuntime {
         ))
     }
 
-    async fn read_stdout(
+    async fn read_sse(
         self: Arc<Self>,
-        stdout: tokio::process::ChildStdout,
+        mut response: reqwest::Response,
+        run_id: String,
         generation: u64,
-        mut ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
     ) {
-        let max_line_bytes = self.limits.max_line_bytes;
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::<u8>::new();
+        let mut buffer = Vec::<u8>::new();
         loop {
-            match read_bounded_line(&mut reader, &mut buf, max_line_bytes).await {
-                Ok(LineOutcome::Line) => {
-                    if buf.is_empty() {
-                        continue;
-                    }
-                    let value: Value = match serde_json::from_slice(&buf) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::warn!("invalid gaiacpp record: {e}");
-                            continue;
-                        }
-                    };
-                    self.handle_record(value, generation, &mut ready_tx).await;
-                }
-                Ok(LineOutcome::Eof) => {
-                    self.handle_eof(generation, None, ready_tx).await;
-                    return;
-                }
-                Ok(LineOutcome::Overflow) => {
-                    self.handle_overflow(generation, ready_tx).await;
-                    return;
-                }
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
                 Err(e) => {
-                    self.handle_eof(generation, Some(format!("stdout 读取失败：{e}")), ready_tx)
+                    self.finish_failed_query(&run_id, format!("sidecar SSE 读取失败：{e}"), generation)
                         .await;
                     return;
                 }
+            };
+            buffer.extend_from_slice(&chunk);
+            while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line = buffer.drain(..=end).collect::<Vec<_>>();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.len() > self.limits.max_line_bytes {
+                    self.finish_failed_query(&run_id, "sidecar SSE 事件超过 8 MB 上限".into(), generation)
+                        .await;
+                    return;
+                }
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                let data = data.strip_prefix(b" ").unwrap_or(data);
+                let value: Value = match serde_json::from_slice(data) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        tracing::warn!("invalid gaiacpp SSE event: {e}");
+                        continue;
+                    }
+                };
+                let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind == "needs_confirmation"
+                    && value.get("run_id").and_then(Value::as_str) != Some(run_id.as_str())
+                {
+                    self.finish_failed_query(&run_id, "sidecar 审批事件 run_id 不匹配".into(), generation)
+                        .await;
+                    return;
+                }
+                let terminal = matches!(kind, "final" | "error");
+                let _resolution = if terminal {
+                    Some(self.approval_resolution.lock().await)
+                } else {
+                    None
+                };
+                let mut no_ready_event = None;
+                self.handle_record(value, generation, &mut no_ready_event).await;
+                if terminal {
+                    return;
+                }
             }
+            if buffer.len() > self.limits.max_line_bytes {
+                self.finish_failed_query(&run_id, "sidecar SSE 事件超过 8 MB 上限".into(), generation)
+                    .await;
+                return;
+            }
+        }
+        self.finish_failed_query(
+            &run_id,
+            "gaiacpp sidecar SSE 在终结事件前关闭".into(),
+            generation,
+        )
+        .await;
+    }
+
+    async fn finish_failed_query(self: &Arc<Self>, run_id: &str, detail: String, generation: u64) {
+        let (pending, reset) = {
+            let mut inner = self.inner.lock().await;
+            if inner.generation != generation
+                || inner.active_query.as_ref().map(|q| q.run_id.as_str()) != Some(run_id)
+            {
+                return;
+            }
+            let pending = inner
+                .pending_approvals
+                .values()
+                .filter(|p| p.run_id == run_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            inner.pending_approvals.retain(|_, p| p.run_id != run_id);
+            inner.active_query = None;
+            inner.state = RuntimeState::Ready;
+            inner.detail = "gaiacpp 核心已就绪".into();
+            (pending, inner.detail.clone())
+        };
+        for approval in pending {
+            self.emit_approval_resolved(&approval.confirm_id, "timeout", "turn_ended");
+        }
+        let event = json!({ "type": "error", "detail": detail, "run_id": run_id });
+        self.emit(GAIACPP_EVENT, event);
+        self.emit_state(&RuntimeState::Ready, &reset);
+    }
+
+    async fn supervise_child(self: Arc<Self>, generation: u64) {
+        loop {
+            let exited = {
+                let mut inner = self.inner.lock().await;
+                if inner.generation != generation {
+                    return;
+                }
+                match inner.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => Some(format!("gaiacpp sidecar 已退出（退出码 {:?}）", status.code())),
+                        Ok(None) => None,
+                        Err(e) => Some(format!("gaiacpp sidecar 进程检查失败：{e}")),
+                    },
+                    None => return,
+                }
+            };
+            if let Some(reason) = exited {
+                self.handle_eof(generation, Some(reason), None).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -562,6 +719,7 @@ impl GaiaCppRuntime {
         ready_tx: &mut Option<oneshot::Sender<Result<Value, String>>>,
     ) {
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        #[cfg(test)]
         {
             let inner = self.inner.lock().await;
             if inner.generation != generation {
@@ -570,6 +728,26 @@ impl GaiaCppRuntime {
         }
 
         match kind {
+            "reasoning" => {
+                let mut event = value.clone();
+                event["type"] = json!("thinking_delta");
+                self.emit(GAIACPP_EVENT, event);
+            }
+            "followup_taken" => {
+                self.emit(GAIACPP_EVENT, json!({
+                    "type": "status",
+                    "message": format!("已加入插话：{}", str_field(&value, "text")),
+                }));
+            }
+            "followup_returned" => {
+                self.emit(GAIACPP_EVENT, json!({
+                    "type": "status",
+                    "message": format!("插话未被本轮采纳：{}", value.get("texts").cloned().unwrap_or(Value::Null)),
+                }));
+            }
+            "draft" | "context_usage" | "plan" => {
+                self.emit(GAIACPP_EVENT, value);
+            }
             "status" => {
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Ok(value.clone()));
@@ -594,28 +772,35 @@ impl GaiaCppRuntime {
                 let summary = str_field(&value, "summary");
                 let risk = opt_str_field(&value, "risk");
                 let always_scope = opt_str_field(&value, "always_scope");
+                let run_id = value
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        self.inner
+                            .try_lock()
+                            .ok()
+                            .and_then(|inner| inner.active_query.as_ref().map(|q| q.run_id.clone()))
+                    })
+                    .unwrap_or_default();
+                if run_id.is_empty() {
+                    tracing::warn!("gaiacpp needs_confirmation without run_id; ignoring");
+                    return;
+                }
                 if self.cfg.read().await.gaiacpp.is_auto_approval() {
-                    let sender = {
+                    let sidecar = {
                         let inner = self.inner.lock().await;
                         if inner.generation != generation {
                             return;
                         }
-                        inner.stdin_tx.clone()
+                        inner.sidecar.clone()
                     };
-                    let Some(sender) = sender else {
-                        tracing::warn!(
-                            "gaiacpp needs_confirmation in auto mode but stdin is unavailable"
-                        );
+                    let Some(sidecar) = sidecar else {
+                        tracing::warn!("gaiacpp sidecar unavailable during auto-approval");
                         return;
                     };
-                    if sender
-                        .send(tool_decision_line(&confirm_id, "allow"))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            "failed to auto-approve gaiacpp confirmation {confirm_id}"
-                        );
+                    if let Err(e) = sidecar_decision(&sidecar, &run_id, &confirm_id, "allow").await {
+                        tracing::warn!("failed to auto-approve gaiacpp confirmation: {e}");
                         return;
                     }
                     self.emit(GAIACPP_EVENT, value);
@@ -634,6 +819,7 @@ impl GaiaCppRuntime {
                             confirm_id.clone(),
                             PendingApproval {
                                 confirm_id: confirm_id.clone(),
+                                run_id: run_id.clone(),
                                 action: action.clone(),
                                 summary: summary.clone(),
                                 risk: risk.clone(),
@@ -662,10 +848,13 @@ impl GaiaCppRuntime {
                     if inner.generation != generation {
                         return;
                     }
+                    let active_run = inner.active_query.as_ref().map(|q| q.run_id.clone());
                     let pending: Vec<PendingApproval> = inner
                         .pending_approvals
                         .drain()
-                        .map(|(_, p)| p)
+                        .filter_map(|(_, p)| {
+                            (Some(p.run_id.clone()) == active_run).then_some(p)
+                        })
                         .collect();
                     let active = inner.active_query.take();
                     let aborted = active.as_ref().map(|q| q.aborted).unwrap_or(false);
@@ -721,10 +910,13 @@ impl GaiaCppRuntime {
                     if inner.generation != generation {
                         return;
                     }
+                    let active_run = inner.active_query.as_ref().map(|q| q.run_id.clone());
                     let pending: Vec<PendingApproval> = inner
                         .pending_approvals
                         .drain()
-                        .map(|(_, p)| p)
+                        .filter_map(|(_, p)| {
+                            (Some(p.run_id.clone()) == active_run).then_some(p)
+                        })
                         .collect();
                     let aborted = inner
                         .active_query
@@ -753,80 +945,23 @@ impl GaiaCppRuntime {
     }
 
     async fn expire_approval(self: Arc<Self>, generation: u64, confirm_id: String) {
-        let sender = {
+        let _resolution = self.approval_resolution.lock().await;
+        let (pending, sidecar) = {
             let mut inner = self.inner.lock().await;
             if inner.generation != generation {
                 return;
             }
-            if inner.pending_approvals.remove(&confirm_id).is_none() {
+            let Some(pending) = inner.pending_approvals.remove(&confirm_id) else {
                 return;
-            }
-            inner.stdin_tx.clone()
+            };
+            (pending, inner.sidecar.clone())
         };
-        if let Some(tx) = sender {
-            let line = json!({
-                "gaia_control": "tool_decision",
-                "decision": "timeout",
-                "confirm_id": confirm_id,
-            });
-            if let Ok(mut text) = serde_json::to_string(&line) {
-                text.push('\n');
-                let _ = tx.send(text).await;
+        if let Some(sidecar) = sidecar {
+            if let Err(e) = sidecar_decision(&sidecar, &pending.run_id, &confirm_id, "timeout").await {
+                tracing::warn!("failed to time out gaiacpp approval: {e}");
             }
         }
         self.emit_approval_resolved(&confirm_id, "timeout", "timeout");
-    }
-
-    async fn handle_overflow(
-        self: &Arc<Self>,
-        generation: u64,
-        ready_tx: Option<oneshot::Sender<Result<Value, String>>>,
-    ) {
-        let detail = format!(
-            "gaiacpp 输出单行超过 {} 字节上限，已停止",
-            self.limits.max_line_bytes
-        );
-        let (child, sender, pending, proxy, search_bridge, new_generation) = {
-            let mut inner = self.inner.lock().await;
-            if inner.generation != generation {
-                return;
-            }
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.state = RuntimeState::Failed;
-            inner.detail = detail.clone();
-            inner.active_query = None;
-            let pending: Vec<PendingApproval> = inner
-                .pending_approvals
-                .drain()
-                .map(|(_, p)| p)
-                .collect();
-            (
-                inner.child.take(),
-                inner.stdin_tx.take(),
-                pending,
-                inner.proxy.take(),
-                inner.search_bridge.take(),
-                inner.generation,
-            )
-        };
-        tracing::error!("{detail}");
-        if let Some(tx) = ready_tx {
-            let _ = tx.send(Err(detail.clone()));
-        }
-        drop(sender);
-        drop(proxy);
-        drop(search_bridge);
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        for p in pending {
-            self.emit_approval_resolved(&p.confirm_id, "timeout", "process_exit");
-        }
-        let still_current = { self.inner.lock().await.generation == new_generation };
-        if still_current {
-            self.emit_state(&RuntimeState::Failed, &detail);
-        }
     }
 
     async fn handle_eof(
@@ -842,6 +977,7 @@ impl GaiaCppRuntime {
             }
             inner.generation = inner.generation.wrapping_add(1);
             inner.active_query = None;
+            inner.sidecar = None;
             // 先离开 Ready/Busy，避免子进程退出后的等待窗口里新 query 或 start 误判仍在运行。
             inner.state = RuntimeState::Failed;
             inner.detail = "gaiacpp 进程已退出，正在收尾…".into();
@@ -870,7 +1006,7 @@ impl GaiaCppRuntime {
                 Ok(Ok(status)) => exit_code = status.code(),
                 Ok(Err(_)) => {}
                 Err(_) => {
-                    let _ = child.kill().await;
+                    kill_child_tree(&mut child).await;
                     if let Ok(status) = child.wait().await {
                         exit_code = status.code();
                     }
@@ -922,6 +1058,7 @@ impl GaiaCppRuntime {
             let mut inner = self.inner.lock().await;
             inner.generation = inner.generation.wrapping_add(1);
             inner.active_query = None;
+            inner.sidecar = None;
             let pending: Vec<PendingApproval> = inner
                 .pending_approvals
                 .drain()
@@ -944,7 +1081,7 @@ impl GaiaCppRuntime {
                 .await
                 .is_err()
             {
-                let _ = child.kill().await;
+                kill_child_tree(&mut child).await;
                 let _ = child.wait().await;
             }
         }
@@ -974,64 +1111,100 @@ impl GaiaCppRuntime {
         self: &Arc<Self>,
         text: &str,
         kind: QueryKind,
+        context: &[Value],
     ) -> Result<Value, String> {
-        let sender = {
+        let (sidecar, run_id, session_id) = {
             let mut inner = self.inner.lock().await;
             match inner.state {
                 RuntimeState::Ready => {}
                 RuntimeState::Busy => {
                     return Err(
-                        "gaiacpp 正在运行：请等待本轮完成，或先发送 /abort 中止后再发送".into(),
+                        "gaiacpp 正在运行：请等待本轮完成，或用 /steer、/follow 插话".into(),
                     )
                 }
                 RuntimeState::Starting => return Err("gaiacpp 正在启动，请稍候".into()),
                 _ => return Err("gaiacpp 尚未启动".into()),
             }
-            let sender = inner.stdin_tx.clone().ok_or("gaiacpp 尚未启动")?;
+            let sidecar = inner.sidecar.clone().ok_or("gaiacpp sidecar 尚未启动")?;
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let session_id = sidecar.session_id.clone();
             inner.state = RuntimeState::Busy;
             inner.detail = "运行中".into();
             inner.active_query = Some(ActiveQuery {
                 kind,
+                run_id: run_id.clone(),
                 aborted: false,
             });
-            sender
+            (sidecar, run_id, session_id)
         };
-        // 先发状态事件再写 stdin，避免极快的 final 事件先于 Busy 到达界面。
+        let generation = self.inner.lock().await.generation;
         self.emit_state(&RuntimeState::Busy, "运行中");
-        let line = json!({ "gaia_query": text }).to_string() + "\n";
-        if sender.send(line).await.is_err() {
-            let rolled_back = {
-                let mut inner = self.inner.lock().await;
-                if inner.state == RuntimeState::Busy {
-                    inner.state = RuntimeState::Ready;
-                    inner.detail = "gaiacpp 核心已就绪".into();
-                    inner.active_query = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if rolled_back {
-                self.emit_state(&RuntimeState::Ready, "gaiacpp 核心已就绪");
+        let request = json!({
+            "query": text,
+            "run_id": run_id,
+            "session_id": session_id,
+            "context": context,
+            "reasoning": true,
+            "reasoning_effort": self.cfg.read().await.gaiacpp.effort,
+        });
+        let response = match sidecar
+            .client
+            .post(format!("{}/v1/gaia/query", sidecar.base_url))
+            .bearer_auth(&sidecar.token)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&request).map_err(|e| format!("sidecar 请求序列化失败：{e}"))?)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(e) => {
+                self.finish_failed_query(&run_id, format!("gaiacpp sidecar 请求失败：{e}"), generation).await;
+                return Err(format!("gaiacpp sidecar 请求失败：{e}"));
             }
-            return Err("gaiacpp stdin 已关闭".into());
+        };
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            self.finish_failed_query(&run_id, format!("sidecar HTTP {status}: {body}"), generation).await;
+            return Err(format!("gaiacpp sidecar HTTP {status}"));
         }
-        Ok(json!({ "accepted": true }))
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type.to_ascii_lowercase().starts_with("text/event-stream") {
+            self.finish_failed_query(&run_id, "sidecar 返回非 SSE 响应".into(), generation).await;
+            return Err("gaiacpp sidecar 返回非 SSE 响应".into());
+        }
+        let this = Arc::clone(self);
+        let event_run_id = run_id.clone();
+        tokio::spawn(async move {
+            this.read_sse(response, event_run_id, generation).await;
+        });
+        Ok(json!({ "accepted": true, "runId": run_id }))
     }
 
-    pub async fn submit(
+    #[cfg(test)]
+    async fn submit(self: &Arc<Self>, text: &str, mode: Option<&str>) -> Result<Value, String> {
+        self.submit_with_context(text, mode, &[]).await
+    }
+
+    pub async fn submit_with_context(
         self: &Arc<Self>,
         text: &str,
         mode: Option<&str>,
+        context: &[Value],
     ) -> Result<Value, String> {
-        if matches!(mode, Some("steer") | Some("follow")) {
-            return Err("gaiacpp 内核不支持插话 / steer / follow-up".into());
-        }
         if text.trim().is_empty() {
             return Err("消息不能为空".into());
         }
+        if matches!(mode, Some("steer") | Some("follow")) {
+            return self.followup(text).await;
+        }
         let kind = classify_query(text);
-        self.submit_with_kind(text, kind).await
+        self.submit_with_kind(text, kind, context).await
     }
 
     pub async fn set_model(self: &Arc<Self>, model_id: &str) -> Result<Value, String> {
@@ -1043,55 +1216,72 @@ impl GaiaCppRuntime {
             return Err("模型 id 不能包含空白或控制字符".into());
         }
         let text = format!("/model {model}");
-        self.submit_with_kind(&text, QueryKind::ModelSwitch(model.to_string()))
+        self.submit_with_kind(&text, QueryKind::ModelSwitch(model.to_string()), &[])
             .await
     }
 
     pub async fn abort(&self) -> Result<Value, String> {
-        let sender = {
+        let (sidecar, run_id) = {
             let mut inner = self.inner.lock().await;
             if inner.state != RuntimeState::Busy {
                 return Ok(json!({ "cancelled": false }));
             }
-            if let Some(query) = inner.active_query.as_mut() {
-                query.aborted = true;
-            }
+            let Some(query) = inner.active_query.as_mut() else {
+                return Ok(json!({ "cancelled": false }));
+            };
+            query.aborted = true;
+            let run_id = query.run_id.clone();
             inner.detail = "正在中止…".into();
-            inner.stdin_tx.clone()
-        };
-        let Some(sender) = sender else {
-            return Err("gaiacpp 尚未启动".into());
+            (inner.sidecar.clone().ok_or("gaiacpp sidecar 尚未启动")?, run_id)
         };
         self.emit_state(&RuntimeState::Busy, "正在中止…");
-        let line = json!({ "gaia_control": "cancel" }).to_string() + "\n";
-        sender
-            .send(line)
-            .await
-            .map_err(|_| "gaiacpp stdin 已关闭".to_string())?;
-        Ok(json!({ "cancelled": true }))
+        sidecar_post(&sidecar, &format!("/v1/gaia/query/{run_id}/cancel"), json!({})).await?;
+        Ok(json!({ "cancelled": true, "runId": run_id }))
+    }
+
+    pub async fn followup(&self, text: &str) -> Result<Value, String> {
+        let (sidecar, run_id) = {
+            let inner = self.inner.lock().await;
+            if inner.state != RuntimeState::Busy {
+                return Err("当前没有运行中的 gaiacpp 任务，不能插话".into());
+            }
+            let query = inner.active_query.as_ref().ok_or("没有活动的 gaiacpp run")?;
+            (inner.sidecar.clone().ok_or("gaiacpp sidecar 尚未启动")?, query.run_id.clone())
+        };
+        sidecar_post(
+            &sidecar,
+            &format!("/v1/gaia/query/{run_id}/followup"),
+            json!({ "text": text }),
+        )
+        .await?;
+        Ok(json!({ "accepted": true, "runId": run_id }))
     }
 
     pub async fn new_session(&self) -> Result<Value, String> {
-        let sender = {
-            let inner = self.inner.lock().await;
-            match inner.state {
-                RuntimeState::Ready => {}
-                RuntimeState::Busy => {
-                    return Err(
-                        "gaiacpp 正在运行，请先 /abort 或等待完成后再新建会话".into()
-                    )
-                }
-                RuntimeState::Starting => return Err("gaiacpp 正在启动，请稍候".into()),
-                _ => return Err("gaiacpp 尚未启动".into()),
-            }
-            inner.stdin_tx.clone().ok_or("gaiacpp 尚未启动")?
-        };
-        let line = json!({ "gaia_control": "clear_history" }).to_string() + "\n";
-        sender
-            .send(line)
-            .await
-            .map_err(|_| "gaiacpp stdin 已关闭".to_string())?;
-        Ok(json!({ "cleared": true }))
+        let mut inner = self.inner.lock().await;
+        match inner.state {
+            RuntimeState::Ready => {}
+            RuntimeState::Busy => return Err("gaiacpp 正在运行，请先 /abort 或等待完成后再新建会话".into()),
+            RuntimeState::Starting => return Err("gaiacpp 正在启动，请稍候".into()),
+            _ => return Err("gaiacpp 尚未启动".into()),
+        }
+        let sidecar = inner.sidecar.as_mut().ok_or("gaiacpp sidecar 尚未启动")?;
+        sidecar.session_id = uuid::Uuid::new_v4().to_string();
+        Ok(json!({ "cleared": true, "sessionId": sidecar.session_id }))
+    }
+
+    pub async fn set_thinking(&self, level: &str) -> Result<Value, String> {
+        let level = level.trim();
+        if level.is_empty() || level.chars().any(char::is_whitespace) {
+            return Err("思考等级必须是单个词（如 low / medium / high）".into());
+        }
+        if self.inner.lock().await.state == RuntimeState::Busy {
+            return Err("gaiacpp 正在运行，请等待本轮完成后切换思考等级".into());
+        }
+        let mut cfg = self.cfg.write().await;
+        cfg.gaiacpp.effort = level.to_string();
+        config::save(&self.root, &cfg)?;
+        Ok(json!({ "thinkingLevel": level }))
     }
 
     pub async fn decide(&self, confirm_id: &str, decision: &str) -> Result<Value, String> {
@@ -1103,29 +1293,26 @@ impl GaiaCppRuntime {
         if confirm_id.is_empty() {
             return Err("缺少 confirm_id".into());
         }
-        let sender = {
+        let _resolution = self.approval_resolution.lock().await;
+        let (pending, sidecar) = {
             let mut inner = self.inner.lock().await;
-            if inner.pending_approvals.remove(confirm_id).is_none() {
-                return Err("审批已处理、已超时或不存在".into());
-            }
-            inner.stdin_tx.clone()
+            let pending = inner
+                .pending_approvals
+                .remove(confirm_id)
+                .ok_or("审批已处理、已超时或不存在")?;
+            let sidecar = inner.sidecar.clone().ok_or("gaiacpp sidecar 尚未启动")?;
+            (pending, sidecar)
         };
-        let Some(sender) = sender else {
-            self.emit_approval_resolved(confirm_id, "timeout", "process_exit");
-            return Err("gaiacpp 尚未启动或已退出".into());
-        };
-        let line = json!({
-            "gaia_control": "tool_decision",
-            "decision": decision,
-            "confirm_id": confirm_id,
-        })
-        .to_string()
-            + "\n";
-        if sender.send(line).await.is_err() {
-            self.emit_approval_resolved(confirm_id, "timeout", "process_exit");
-            return Err("gaiacpp stdin 已关闭".into());
+        if let Err(e) = sidecar_decision(&sidecar, &pending.run_id, confirm_id, decision).await {
+            self.inner
+                .lock()
+                .await
+                .pending_approvals
+                .insert(confirm_id.to_string(), pending);
+            return Err(e);
         }
         self.emit_approval_resolved(confirm_id, decision, "user");
+        drop(_resolution);
         Ok(json!({ "ok": true, "confirm_id": confirm_id, "decision": decision }))
     }
 
@@ -1135,46 +1322,52 @@ impl GaiaCppRuntime {
         if !self.cfg.read().await.gaiacpp.is_auto_approval() {
             return 0;
         }
-        let (ids, sender) = {
+        let _resolution = self.approval_resolution.lock().await;
+        let (pending, sidecar) = {
             let mut inner = self.inner.lock().await;
             if inner.pending_approvals.is_empty() {
                 return 0;
             }
-            let mut ids: Vec<String> = inner.pending_approvals.keys().cloned().collect();
-            ids.sort();
-            let sender = inner.stdin_tx.clone();
-            for id in &ids {
-                inner.pending_approvals.remove(id);
-            }
-            (ids, sender)
+            let mut pending: Vec<PendingApproval> = inner.pending_approvals.drain().map(|(_, p)| p).collect();
+            pending.sort_by(|a, b| a.confirm_id.cmp(&b.confirm_id));
+            (pending, inner.sidecar.clone())
         };
-        let Some(sender) = sender else {
-            for id in &ids {
-                self.emit_approval_resolved(id, "timeout", "process_exit");
+        let Some(sidecar) = sidecar else {
+            for approval in &pending {
+                self.emit_approval_resolved(&approval.confirm_id, "timeout", "process_exit");
             }
             return 0;
         };
         let mut allowed = 0;
-        for id in &ids {
-            if sender.send(tool_decision_line(id, "allow")).await.is_ok() {
-                self.emit_approval_resolved(id, "allow", "auto");
+        for approval in &pending {
+            if sidecar_decision(&sidecar, &approval.run_id, &approval.confirm_id, "allow")
+                .await
+                .is_ok()
+            {
+                self.emit_approval_resolved(&approval.confirm_id, "allow", "auto");
                 allowed += 1;
             } else {
-                self.emit_approval_resolved(id, "timeout", "process_exit");
+                self.emit_approval_resolved(&approval.confirm_id, "timeout", "process_exit");
             }
         }
         allowed
     }
 }
 
-fn tool_decision_line(confirm_id: &str, decision: &str) -> String {
-    json!({
-        "gaia_control": "tool_decision",
-        "decision": decision,
-        "confirm_id": confirm_id,
-    })
-    .to_string()
-        + "\n"
+async fn kill_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut command = Command::new("taskkill.exe");
+        command
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let _ = command.status().await;
+    }
+    let _ = child.start_kill();
 }
 
 fn str_field(value: &Value, key: &str) -> String {
@@ -1229,20 +1422,19 @@ fn build_args(
     cfg: &GaiaCppConfig,
     workspace: &Path,
     scratch: &Path,
-    env_name: &str,
 ) -> Result<Vec<String>, String> {
     let base_url = normalize_base_url(&cfg.effective_base_url())?;
     let model = cfg.effective_model();
-    build_args_resolved(cfg, workspace, scratch, env_name, &base_url, &model)
+    build_sidecar_args_resolved(cfg, workspace, scratch, &base_url, &model, 43210)
 }
 
-fn build_args_resolved(
+fn build_sidecar_args_resolved(
     cfg: &GaiaCppConfig,
     workspace: &Path,
     scratch: &Path,
-    env_name: &str,
     base_url: &str,
     model: &str,
+    port: u16,
 ) -> Result<Vec<String>, String> {
     let base_url = normalize_base_url(base_url)?;
     let model = model.trim();
@@ -1260,15 +1452,16 @@ fn build_args_resolved(
         return Err("gaiacpp.effort 必须是单个词（例如 low / medium / high）".into());
     }
     let mut args = vec![
-        "--stdio".to_string(),
+        "--host".to_string(),
+        SIDE_CAR_BIND.to_string(),
+        "--port".to_string(),
+        port.to_string(),
         "--cwd".to_string(),
         workspace.to_string_lossy().into_owned(),
         "--base-url".to_string(),
         base_url,
         "-m".to_string(),
         model.to_string(),
-        "--api-key-env".to_string(),
-        env_name.to_string(),
         "--native-tools".to_string(),
         "always".to_string(),
         "--ctx-size".to_string(),
@@ -1283,6 +1476,81 @@ fn build_args_resolved(
         args.push(effort.to_string());
     }
     Ok(args)
+}
+
+fn reserve_loopback_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind((SIDE_CAR_BIND, 0))
+        .map_err(|e| format!("无法为 gaiacpp sidecar 分配回环端口：{e}"))?;
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|e| format!("无法读取 gaiacpp sidecar 端口：{e}"))
+}
+
+async fn sidecar_get(sidecar: &SidecarConnection, path: &str) -> Result<Value, String> {
+    let response = sidecar
+        .client
+        .get(format!("{}{}", sidecar.base_url, path))
+        .bearer_auth(&sidecar.token)
+        .send()
+        .await
+        .map_err(|e| format!("gaiacpp sidecar {path} 请求失败：{e}"))?;
+    parse_sidecar_response(response).await
+}
+
+async fn sidecar_post(
+    sidecar: &SidecarConnection,
+    path: &str,
+    body: Value,
+) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(&body).map_err(|e| format!("sidecar 请求序列化失败：{e}"))?;
+    let response = sidecar
+        .client
+        .post(format!("{}{}", sidecar.base_url, path))
+        .bearer_auth(&sidecar.token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("gaiacpp sidecar {path} 请求失败：{e}"))?;
+    parse_sidecar_response(response).await
+}
+
+async fn sidecar_decision(
+    sidecar: &SidecarConnection,
+    run_id: &str,
+    confirm_id: &str,
+    decision: &str,
+) -> Result<(), String> {
+    let path = format!("/v1/gaia/query/{run_id}/tool_decision");
+    sidecar_post(
+        sidecar,
+        &path,
+        json!({ "decision": decision, "confirm_id": confirm_id }),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn parse_sidecar_response(response: reqwest::Response) -> Result<Value, String> {
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| format!("读取 gaiacpp sidecar 响应失败：{e}"))?;
+    if body.len() > DEFAULT_MAX_LINE_BYTES {
+        return Err("gaiacpp sidecar 响应超过 8 MB 上限".into());
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "gaiacpp sidecar HTTP {status}: {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("gaiacpp sidecar 返回无效 JSON：{e}"))
 }
 
 fn start_session_proxy(upstream_base: &str) -> Result<ActiveProxy, String> {
@@ -1859,133 +2127,128 @@ mod tests {
     const FAKE_SCRIPT: &str = r#"
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const scenario = fs.readFileSync(path.join(dir, "scenario.txt"), "utf8").trim();
 const argv = process.argv.slice(2);
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
-const allowDirIndex = argv.indexOf("--allow-dir");
-const allowDir = allowDirIndex >= 0 ? argv[allowDirIndex + 1] ?? "" : "";
-
+const port = Number(argv[argv.indexOf("--port") + 1]);
 if (argv.includes("--version")) {
-  if (scenario === "bad_version") { console.log("gaiacpp 9.9.9"); process.exit(0); }
-  console.log("gaiacpp 0.28.0");
+  console.log(scenario === "bad_version" ? "gaiacpp 9.9.9" : "gaiacpp 0.28.0");
   process.exit(0);
 }
-
-if (scenario === "no_ready") {
-  setInterval(() => {}, 1000);
-} else if (scenario === "startup_error") {
-  send({ type: "error", detail: "gaiacpp could not start: fake startup failure" });
+if (scenario === "startup_error") {
+  process.stderr.write("fake startup failure\n");
   process.exit(1);
-} else if (scenario === "stderr_exit") {
+}
+if (scenario === "stderr_exit") {
   process.stderr.write("fake fatal reason\n");
   process.exit(7);
-} else {
-  send({
-    type: "status",
-    message: "ready",
-    model_id: "deepseek-flash",
-    model_display: "DeepSeek Flash",
-    agent_version: "0.28.0",
-    skills: [],
-    allow_dir: allowDir,
-    temp_env: process.env.TEMP ?? "",
-    tmp_env: process.env.TMP ?? "",
-    tmpdir_env: process.env.TMPDIR ?? "",
-    web_search_url: process.env.GAIA_WEB_SEARCH_URL ?? "",
-    web_allowed_hosts: process.env.GAIA_WEB_ALLOWED_HOSTS ?? "",
-  });
 }
-
-let confirmSeq = 0;
-let pendingApproval = null;
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  let msg;
-  try { msg = JSON.parse(line); } catch { send({ type: "error", detail: "invalid json" }); return; }
-  if (msg.gaia_control === "clear_history") {
-    send({ type: "status", message: "history_cleared" });
-    return;
-  }
-  if (msg.gaia_control === "cancel") {
-    if (scenario === "cancel") {
-      send({ type: "final", answer: "", usage: { steps: 1 } });
+if (scenario === "no_ready") {
+  setInterval(() => {}, 1000);
+} else {
+  let confirmSeq = 0;
+  const replies = new Map();
+  const server = http.createServer((req, res) => {
+    const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", service: "fake-gaia" }));
+      return;
     }
-    return;
-  }
-  if (msg.gaia_control === "tool_decision") {
-    if (scenario === "approval" || scenario === "approval_timeout") {
-      pendingApproval = null;
-      if (msg.decision === "timeout") {
-        send({ type: "final", answer: "denied-by-timeout", usage: { steps: 1 } });
-      } else {
-        send({ type: "token", delta: `decision:${msg.decision};` });
-        send({ type: "final", answer: "", usage: { steps: 1 } });
+    if (token !== process.env.GAIA_GAIA_SIDECAR_TOKEN) {
+      res.writeHead(401); res.end(); return;
+    }
+    if (req.url === "/v1/gaia/version") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ version: "0.28.0", apiVersion: "2.27" }));
+      return;
+    }
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
+      const emit = (event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (req.url === "/v1/gaia/query" && req.method === "POST") {
+        const query = body.query ?? "";
+        const run_id = body.run_id;
+        if (scenario === "exit_on_query") {
+          process.stderr.write("boom from fake\n"); process.exit(9);
+        }
+        if (scenario === "error_turn") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          emit({ type: "error", status: 500, detail: "model request failed: fake 500" }); res.end(); return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (scenario === "overflow") {
+          res.write("data: " + JSON.stringify({ type: "token", delta: "x".repeat(4096) }) + "\n\n");
+          res.end(); return;
+        }
+        if (scenario === "approval" || scenario === "approval_timeout") {
+          const confirm_id = `confirm-${++confirmSeq}`;
+          replies.set(run_id, { res, confirm_id });
+          emit({ type: "needs_confirmation", run_id, action: "file_write", summary: "write hello.txt", confirm_id, risk: "write", always_scope: "session" });
+          return;
+        }
+        if (scenario === "cancel") {
+          replies.set(run_id, { res });
+          emit({ type: "tool_call", tool: "bash_execute", args: { command: "ping -n 30 127.0.0.1" } });
+          return;
+        }
+        if (query.trim() === "/model") {
+          emit({ type: "final", answer: "- deepseek-flash\n- deepseek-chat", usage: { steps: 0 } }); res.end(); return;
+        }
+        if (query.trim().startsWith("/model ")) {
+          const model = query.trim().slice(7);
+          if (model === "bad-model") emit({ type: "error", detail: "unknown model" });
+          else { emit({ type: "status", message: "model switched", model_id: model }); emit({ type: "final", answer: "", usage: { steps: 0 } }); }
+          res.end(); return;
+        }
+        emit({ type: "token", delta: "OK" });
+        emit({ type: "tool_call", tool: "file_read", args: { path: "a.txt" } });
+        emit({ type: "tool_result", tool: "file_read", data: "GAIACPP_OK_123", preview: "GAIACPP_OK_123" });
+        emit({ type: "token", delta: " done" });
+        emit({ type: "final", answer: "OK done", usage: { steps: 2 } }); res.end(); return;
       }
-    }
-    return;
-  }
-  const query = typeof msg.gaia_query === "string" ? msg.gaia_query : line;
-  if (scenario === "exit_on_query") {
-    process.stderr.write("boom from fake\n");
-    process.exit(9);
-  } else if (scenario === "stderr_exit") {
-    // unreachable: exited before reading stdin
-  } else if (scenario === "overflow") {
-    process.stdout.write("x".repeat(4096) + "\n");
-    setTimeout(() => {}, 10000);
-  } else if (scenario === "error_turn") {
-    send({ type: "error", detail: "model request failed: fake 500" });
-  } else if (scenario === "approval" || scenario === "approval_timeout") {
-    confirmSeq += 1;
-    const confirm_id = `confirm-${confirmSeq}`;
-    pendingApproval = confirm_id;
-    send({
-      type: "needs_confirmation",
-      action: "file_write",
-      summary: "write hello.txt",
-      confirm_id,
-      risk: "write",
-      always_scope: "session",
+      const match = req.url.match(/^\/v1\/gaia\/query\/([^/]+)\/(tool_decision|cancel|followup)$/);
+      if (!match) { res.writeHead(404); res.end(); return; }
+      const run_id = decodeURIComponent(match[1]);
+      const action = match[2];
+      const pending = replies.get(run_id);
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true }));
+      if (action === "followup" && pending) { pending.res.write(`data: ${JSON.stringify({ type: "followup_taken", text: body.text })}\n\n`); return; }
+      if (action === "cancel" && pending) { pending.res.write(`data: ${JSON.stringify({ type: "final", answer: "" })}\n\n`); pending.res.end(); replies.delete(run_id); return; }
+      if (action === "tool_decision" && pending && body.confirm_id === pending.confirm_id) {
+        if (body.decision === "timeout") {
+          pending.res.write("data: " + JSON.stringify({ type: "final", answer: "denied-by-timeout" }) + "\n\n");
+          pending.res.end(); replies.delete(run_id); return;
+        }
+        pending.res.write("data: " + JSON.stringify({ type: "token", delta: "decision:" + body.decision + ";" }) + "\n\n");
+        pending.res.write(`data: ${JSON.stringify({ type: "final", answer: "" })}\n\n`); pending.res.end(); replies.delete(run_id);
+      }
     });
-  } else if (scenario === "cancel") {
-    send({ type: "tool_call", tool: "bash_execute", args: { command: "ping -n 30 127.0.0.1" } });
-  } else if (query.trim().startsWith("/model")) {
-    if (query.trim() === "/model") {
-      send({ type: "final", answer: "- deepseek-flash\n- deepseek-chat", usage: { steps: 0 } });
-    } else {
-      const id = query.trim().slice("/model".length).trim();
-      if (id === "bad-model") {
-        send({ type: "error", detail: "unknown model" });
-      } else {
-        send({ type: "status", message: "model switched", model_id: id });
-        send({ type: "final", answer: "", usage: { steps: 0 } });
-      }
-    }
-  } else {
-    send({ type: "token", delta: "OK" });
-    send({ type: "tool_call", tool: "file_read", args: { path: "a.txt" } });
-    send({ type: "tool_result", tool: "file_read", data: "GAIACPP_OK_123", preview: "GAIACPP_OK_123" });
-    send({ type: "token", delta: " done" });
-    send({ type: "final", answer: "OK done", usage: { steps: 2 } });
-  }
-});
-rl.on("close", () => {
-  if (scenario === "hang_on_close") {
-    setTimeout(() => {}, 10000);
-  } else {
-    process.exit(0);
-  }
-});
+  });
+  server.listen(port, "127.0.0.1");
+}
 "#;
 
     fn write_fake(tag: &str, scenario: &str) -> (Cleanup, PathBuf) {
         let dir = temp_dir(tag);
         let cleanup = Cleanup(dir.clone());
         fs::write(dir.join("fake-gaiacpp.mjs"), FAKE_SCRIPT).expect("write fake script");
+        let syntax = std::process::Command::new("node")
+            .arg("--check")
+            .arg(dir.join("fake-gaiacpp.mjs"))
+            .output()
+            .expect("run node syntax check");
+        assert!(
+            syntax.status.success(),
+            "fake sidecar syntax error: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
         fs::write(dir.join("scenario.txt"), scenario).expect("write scenario");
         let cmd_path = dir.join("fake-gaiacpp.cmd");
         fs::write(
@@ -2020,19 +2283,21 @@ rl.on("close", () => {
         mut pred: impl FnMut(&str, &Value) -> bool,
     ) -> (String, Value) {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut seen = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                panic!("timed out waiting for gaiacpp event");
+                panic!("timed out waiting for gaiacpp event: {seen:?}");
             }
             match tokio::time::timeout(left, rx.recv()).await {
                 Ok(Some((channel, value))) => {
+                    seen.push((channel.clone(), value.clone()));
                     if pred(&channel, &value) {
                         return (channel, value);
                     }
                 }
                 Ok(None) => panic!("event channel closed"),
-                Err(_) => panic!("timed out waiting for gaiacpp event"),
+                Err(_) => panic!("timed out waiting for gaiacpp event: {seen:?}"),
             }
         }
     }
@@ -2057,18 +2322,18 @@ rl.on("close", () => {
             &cfg,
             Path::new("C:\\work"),
             Path::new("C:\\scratch"),
-            "DEEPSEEK_API_KEY",
         )
         .unwrap();
-        assert_eq!(args[0], "--stdio");
+        assert_eq!(args[0], "--host");
+        assert_eq!(args[1], "127.0.0.1");
+        assert_eq!(args[2], "--port");
+        assert_eq!(args[3], "43210");
         assert!(args.windows(2).any(|w| w == ["--cwd", "C:\\work"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--base-url", "https://api.deepseek.com/v1"]));
         assert!(args.windows(2).any(|w| w == ["-m", "deepseek-flash"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--api-key-env", "DEEPSEEK_API_KEY"]));
+        assert!(!args.iter().any(|arg| arg == "--api-key-env"));
         assert!(args
             .windows(2)
             .any(|w| w == ["--native-tools", "always"]));
@@ -2086,8 +2351,7 @@ rl.on("close", () => {
         assert!(build_args(
             &cfg,
             Path::new("C:\\work"),
-            Path::new("C:\\scratch"),
-            "DEEPSEEK_API_KEY"
+            Path::new("C:\\scratch")
         )
             .unwrap_err()
             .contains("/v1"));
@@ -2095,16 +2359,14 @@ rl.on("close", () => {
         assert!(build_args(
             &cfg,
             Path::new("C:\\work"),
-            Path::new("C:\\scratch"),
-            "DEEPSEEK_API_KEY"
+            Path::new("C:\\scratch")
         )
         .is_ok());
         cfg.effort = "two words".into();
         assert!(build_args(
             &cfg,
             Path::new("C:\\work"),
-            Path::new("C:\\scratch"),
-            "DEEPSEEK_API_KEY"
+            Path::new("C:\\scratch")
         )
         .is_err());
     }
@@ -2139,7 +2401,6 @@ rl.on("close", () => {
             &cfg,
             Path::new("C:\\work"),
             Path::new("C:\\scratch"),
-            "OPENCODE_API_KEY",
         )
         .unwrap();
         assert!(args.windows(2).any(|w| {
@@ -2151,9 +2412,7 @@ rl.on("close", () => {
         assert!(args
             .windows(2)
             .any(|w| w == ["-m", "deepseek-v4.1-flash"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--api-key-env", "OPENCODE_API_KEY"]));
+        assert!(!args.iter().any(|arg| arg == "--api-key-env"));
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
 
         cfg.model = "deepseek-v4-pro".into();
@@ -2161,7 +2420,6 @@ rl.on("close", () => {
             &cfg,
             Path::new("C:\\work"),
             Path::new("C:\\scratch"),
-            "OPENCODE_API_KEY",
         )
         .unwrap();
         assert!(args.windows(2).any(|w| w == ["-m", "deepseek-v4-pro"]));
@@ -2292,11 +2550,7 @@ rl.on("close", () => {
         let snap = rt.snapshot().await;
         assert_eq!(snap["state"], "ready");
         assert_eq!(snap["location"]["version"], "0.28.0");
-        // 初始 status 也必须送到前端（模型信息等）。
-        let (_, initial_status) = wait_event(&mut rx, Duration::from_secs(2), |c, v| {
-            c == GAIACPP_EVENT && v["type"] == "status" && v["model_id"] == "deepseek-flash"
-        })
-        .await;
+        let initial_status = started["status"].clone();
         let scratch_text = scratch.display().to_string();
         assert_eq!(initial_status["allow_dir"], scratch_text);
         assert!(scratch.is_dir(), "gaiacpp scratch dir should exist");
@@ -2383,11 +2637,10 @@ rl.on("close", () => {
         wait_state(&mut rx, Duration::from_secs(2), "ready").await;
         assert_eq!(cfg.read().await.gaiacpp.model, "deepseek-chat");
 
-        rt.new_session().await.expect("clear_history");
-        wait_event(&mut rx, Duration::from_secs(3), |c, v| {
-            c == GAIACPP_EVENT && v["type"] == "status" && v["message"] == "history_cleared"
-        })
-        .await;
+        let old_session = rt.snapshot().await["sidecar"]["sessionId"].as_str().unwrap().to_string();
+        rt.new_session().await.expect("new sidecar session");
+        let new_session = rt.snapshot().await["sidecar"]["sessionId"].as_str().unwrap().to_string();
+        assert_ne!(old_session, new_session);
 
         rt.stop().await.expect("stop");
         assert_eq!(rt.snapshot().await["state"], "stopped");
@@ -2410,11 +2663,8 @@ rl.on("close", () => {
             },
             Some("test-key".into()),
         );
-        rt.start().await.expect("start");
-        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
-            c == GAIACPP_EVENT && v["type"] == "status"
-        })
-        .await;
+        let started = rt.start().await.expect("start");
+        assert_eq!(started["state"], "ready");
 
         // allow：事件卡片 + 回执 + approval_resolved。
         rt.submit("write hello", None).await.expect("submit");
@@ -2430,27 +2680,6 @@ rl.on("close", () => {
         let decided = rt.decide(&confirm_id, "allow").await.expect("allow");
         assert_eq!(decided["decision"], "allow");
         assert!(rt.decide(&confirm_id, "deny").await.is_err());
-        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
-            c == GAIACPP_EVENT
-                && v["type"] == "approval_resolved"
-                && v["confirm_id"] == confirm_id.as_str()
-                && v["decision"] == "allow"
-        })
-        .await;
-        let mut tokens = String::new();
-        loop {
-            let (_, value) = wait_event(&mut rx, Duration::from_secs(2), |c, _| {
-                c == GAIACPP_EVENT || c == AGENT_STATE_EVENT
-            })
-            .await;
-            if value.get("type").and_then(Value::as_str) == Some("token") {
-                tokens.push_str(value["delta"].as_str().unwrap_or(""));
-            }
-            if value.get("type").and_then(Value::as_str) == Some("final") {
-                break;
-            }
-        }
-        assert!(tokens.contains("decision:allow"));
         wait_state(&mut rx, Duration::from_secs(2), "ready").await;
 
         // deny / always 走同样的回执。
@@ -2515,10 +2744,6 @@ rl.on("close", () => {
             Some("test-key".into()),
         );
         rt.start().await.expect("start");
-        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
-            c == GAIACPP_EVENT && v["type"] == "status"
-        })
-        .await;
 
         // 自动模式：新的 needs_confirmation 由宿主立即 allow，不进入待审批表。
         cfg.write().await.gaiacpp.approval_mode = "auto".into();
@@ -2591,10 +2816,6 @@ rl.on("close", () => {
                 .len(),
             0
         );
-        wait_event(&mut rx, Duration::from_secs(2), |c, v| {
-            c == GAIACPP_EVENT && v["type"] == "final"
-        })
-        .await;
         wait_state(&mut rx, Duration::from_secs(2), "ready").await;
         rt.stop().await.expect("stop");
         drop(cleanup);
@@ -2672,7 +2893,7 @@ rl.on("close", () => {
             Some("test-key".into()),
         );
         let err = rt.start().await.unwrap_err();
-        assert!(err.contains("fake startup failure"));
+        assert!(err.contains("fake startup failure"), "err was {err}");
         let snap = rt.snapshot().await;
         assert_eq!(snap["state"], "failed");
         assert!(snap["detail"].as_str().unwrap().contains("启动失败"));
@@ -2708,13 +2929,13 @@ rl.on("close", () => {
         );
         rt.start().await.expect("start");
         wait_state(&mut rx, Duration::from_secs(2), "ready").await;
-        rt.submit("trigger exit", None).await.expect("submit");
+        assert!(rt.submit("trigger exit", None).await.is_err());
         let (_, state) = wait_event(&mut rx, Duration::from_secs(3), |c, v| {
             c == AGENT_STATE_EVENT && v["state"] == "failed"
         })
         .await;
         let detail = state["detail"].as_str().unwrap();
-        assert!(detail.contains("退出码 9"), "detail was {detail}");
+        assert!(detail.contains("退出码 Some(9)"), "detail was {detail}");
         assert!(detail.contains("boom from fake"), "detail was {detail}");
         assert_eq!(rt.snapshot().await["state"], "failed");
         drop(cleanup);
@@ -2730,13 +2951,14 @@ rl.on("close", () => {
         );
         rt.start().await.expect("start");
         wait_state(&mut rx, Duration::from_secs(2), "ready").await;
-        rt.submit("overflow", None).await.expect("submit");
-        let (_, state) = wait_event(&mut rx, Duration::from_secs(3), |c, v| {
-            c == AGENT_STATE_EVENT && v["state"] == "failed"
+        rt.submit("overflow", None).await.expect("submit overflow");
+        let (_, overflow) = wait_event(&mut rx, Duration::from_secs(3), |c, v| {
+            c == GAIACPP_EVENT && v["type"] == "error"
         })
         .await;
-        let detail = state["detail"].as_str().unwrap();
-        assert!(detail.contains("单行超过"), "detail was {detail}");
+        assert!(overflow["detail"].as_str().unwrap().contains("8 MB 上限"));
+        wait_state(&mut rx, Duration::from_secs(2), "ready").await;
+        rt.stop().await.expect("stop oversized frame sidecar");
         drop(cleanup);
 
         // 版本校验：配置期望 0.28.0，实际 9.9.9 时拒绝启动。

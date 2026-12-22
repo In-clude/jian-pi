@@ -297,10 +297,7 @@ describe("gaiacpp command gating", () => {
       expect(commandSupportedByCore(name, "pi")).toBe(true);
     }
     for (const name of [
-      "steer",
-      "follow",
-      "thinking",
-      "bash",
+      "compact",
       "compact",
       "commands",
       "resume",

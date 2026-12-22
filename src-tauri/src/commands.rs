@@ -66,8 +66,13 @@ pub async fn agent_restart(rt: Rt<'_>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn agent_submit(rt: Rt<'_>, text: String, mode: Option<String>) -> Result<Value, String> {
-    rt.submit(&text, mode.as_deref()).await
+pub async fn agent_submit(
+    rt: Rt<'_>,
+    text: String,
+    mode: Option<String>,
+    context: Option<Vec<Value>>,
+) -> Result<Value, String> {
+    rt.submit(&text, mode.as_deref(), context.as_deref().unwrap_or(&[])).await
 }
 
 #[tauri::command]

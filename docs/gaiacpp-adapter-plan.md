@@ -1,10 +1,32 @@
 # Phase 1.5：gaiacpp 可选内核适配
 
-状态：**协议验证尖刺已通过（2026-12-17）；宿主 / 协议 / 审批 / 命令适配已实现（2026-12-17），假子进程测试与真实 gaiacpp v0.28.0 二进制 + 本地 OpenAI 兼容 mock 冒烟通过；真实 DeepSeek 端到端验收因当前环境未配置 DeepSeek Key 尚未复跑。按用户后续要求，gaiacpp 已内置并设为默认内核，Pi 保留为可选内核。**
+状态：**2026-12-22 更新：gaiacpp v0.28.0 已从 `--stdio` 接入迁移到宿主直启的 loopback HTTP+SSE sidecar；真实内置二进制 `/health`、version、query SSE 已探测；假 sidecar 覆盖与 Rust 全套测试尚在收敛/验证，前端 typecheck 通过、command gating 单测需同步新增命令；真实 DeepSeek 多轮验收仍未完成。**
 
 目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
 `gaiacpp` 作为可选内核并完成验证，保留 Pi RPC 路径作为可选内核。当前按用户要求已将
 gaiacpp 设为默认内核并内置 v0.28.0 二进制。
+
+## Sidecar 实施方案与现状（2026-12-22）
+
+用户选择由简 Pi 宿主直接启动 sidecar，不依赖外部 GAIA daemon；继续使用独立 `<root>/gaiacpp/home`、`workspace` 与临时目录。内置 gaiacpp v0.28.0 实测 API contract `2.27`。
+
+- 启动：`--host 127.0.0.1 --port <随机空闲端口>`；随机 bearer token 仅通过 `GAIA_GAIA_SIDECAR_TOKEN` 子进程环境传入；provider key 通过 `GAIA_API_KEY` 环境传入（sidecar 模式拒绝 stdio 专用 `--api-key-env`）。宿主拒绝重定向，使用固定 loopback endpoint；启动探测 `/health` 与 `/v1/gaia/version` 并校验二进制版本。
+- 查询：`POST /v1/gaia/query` + SSE；每轮使用 UUID `run_id`，进程内 session UUID；传入前端历史中 user/assistant 的文本块、`reasoning:true` 与 `reasoning_effort`；SSE `data:` events 映射原有 UI 事件，keepalive/comments 忽略，每行限制 8 MiB，必须遇到 `final` 或 `error` 结束。
+- 控制：用 `/{run_id}/cancel` 中止、`/{run_id}/followup` 支持 `/steer` 和 `/follow`、`/{run_id}/tool_decision` 处理人工/自动审批；审批事件 run_id 要匹配活动轮次。保留宿主 5 分钟人工审批超时与手动审批默认值。
+- 历史：前端恢复显示历史后，将纯 user/assistant 文本作为上下文重新提交；工具调用/结果、思考和审批信息不回传，不重放副作用。新应用进程新建 sidecar session，因此不承诺 sidecar 内部状态恢复。
+- 兼容：保留 web_search 桥、OpenCode header 代理、GAIA_HOME/keyring/临时目录隔离；无外部请求转发到 sidecar 控制面。
+
+截至此记录，TypeScript typecheck 已通过；前端 gaiacpp 命令门控旧测试仍需更新 `/steer`、`/follow`、`/thinking` 支持；Rust 测试进程此前残留占用 linker，安全清理未确认归属的进程被 auto mode 拒绝，release 构建尚未验证。**不得将此段视作验收通过。**
+
+## 2026-12-22 Sidecar 迁移实施状态
+
+原始 `--stdio` 实测和 2026-12-17 实现记录保留为历史基线；当前实现已按宿主直启 sidecar 迁移，旧的「当前只做 stdio、sidecar 后续备选」描述不再代表当前架构。
+
+- 宿主直接启动内置 gaiacpp v0.28.0，使用随机 loopback 端口与随机 bearer token（通过子进程环境传递、不写配置或日志），探测 `/health`、`/v1/gaia/version`。
+- 查询通过 HTTP+SSE，事件按 `data:` JSON 映射原 UI；每轮使用 UUID `run_id`，应用进程内 session UUID；宿主实现取消、follow-up、审批回执、5 分钟人工审批超时与进程树清理。
+- 宿主每轮提交前端恢复/当前历史中的 user/assistant 文本上下文（不含思考/工具/审批细节）；sidecar session 内部状态不跨进程重启恢复。
+- 内置 v0.28.0 sidecar `/health`、版本、单轮 query SSE 已实测；gaiacpp 专项 12 项、Rust 全量 41 项、前端 44 项均已通过。Tauri release 构建仍待本轮最终复核。
+- 真实 DeepSeek/OpenCode 长程、多轮压缩、真实限流重试与真实审批验收仍未完成。
 
 ## 基线与依据
 

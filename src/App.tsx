@@ -351,11 +351,19 @@ export function App() {
       case "thinking": {
         if (!args) {
           const state = rec(await call<unknown>("agent_get_state"));
-          appendSystem(`当前思考等级：${text(state?.thinkingLevel, "unknown")}`, "思考");
+          const gaiacpp = rec(rec(state?.config)?.gaiacpp);
+          appendSystem(
+            `当前思考等级：${text(activeCore.value === "gaiacpp" ? gaiacpp?.effort : state?.thinkingLevel, "unknown")}`,
+            "思考",
+          );
         } else {
-          await call("agent_set_thinking", { level: args });
-          await persistAgentConfig({ thinking: args });
-          appendSystem(`思考等级已设为 ${args}`, "思考");
+          if (activeCore.value === "gaiacpp") {
+            await call("agent_set_thinking", { level: args });
+          } else {
+            await call("agent_set_thinking", { level: args });
+            await persistAgentConfig({ thinking: args });
+          }
+          appendSystem(`思考等级已设为 ${args}（下一轮生效）`, "思考");
         }
         return;
       }
