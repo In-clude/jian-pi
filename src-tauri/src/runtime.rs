@@ -517,10 +517,15 @@ impl Runtime {
         sender.send(line).await.map_err(|_| "Pi stdin 已关闭".to_string())
     }
 
-    pub async fn submit(&self, text: &str, mode: Option<&str>) -> Result<Value, String> {
+    pub async fn submit(
+        &self,
+        text: &str,
+        mode: Option<&str>,
+        context: &[Value],
+    ) -> Result<Value, String> {
         if self.is_gaiacpp().await {
             let gaia = Arc::clone(&self.gaiacpp);
-            return gaia.submit(text, mode).await;
+            return gaia.submit_with_context(text, mode, context).await;
         }
         let busy = {
             let inner = self.inner.lock().await;
@@ -721,9 +726,11 @@ impl Runtime {
 
     pub async fn set_thinking(&self, level: &str) -> Result<Value, String> {
         if self.is_gaiacpp().await {
-            return Err(
-                "gaiacpp 内核不支持运行中切换思考等级；请修改 gaiacpp.effort 后执行 /reload".into(),
-            );
+            let level = level.trim();
+            if level.is_empty() || level.chars().any(char::is_whitespace) {
+                return Err("思考等级必须是单个词（如 low / medium / high）".into());
+            }
+            return self.gaiacpp.set_thinking(level).await;
         }
         self.command(
             json!({"type":"set_thinking_level","level":level}),

@@ -380,6 +380,19 @@ function normalizeToolArgs(args: unknown): unknown {
   }
 }
 
+export function gaiacppTextContext(excludeLastUser = false): Array<{ role: "user" | "assistant"; content: string }> {
+  const list = excludeLastUser ? messages.value.slice(0, -1) : messages.value;
+  return list.flatMap((message) => {
+    if (message.role !== "user" && message.role !== "assistant") return [];
+    const content = message.blocks
+      .filter((block) => block.kind === "text")
+      .map((block) => block.text)
+      .join("")
+      .trim();
+    return content ? [{ role: message.role, content }] : [];
+  });
+}
+
 function formatToolResult(data: unknown): string {
   if (typeof data === "string") return data;
   const rec = asRecord(data);
@@ -826,6 +839,12 @@ export function handleGaiaEvent(payload: unknown): void {
       }
       return;
     }
+    case "thinking_delta": {
+      const id = ensureAssistant();
+      clearThinkingProgress(id);
+      appendThinking(id, str(event.delta));
+      return;
+    }
     case "token": {
       const id = ensureAssistant();
       clearThinkingProgress(id);
@@ -1044,7 +1063,8 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
   appendUser(text);
   stopSpeaking();
   try {
-    await call("agent_submit", { text, mode });
+    const context = activeCore.value === "gaiacpp" ? gaiacppTextContext(true) : undefined;
+    await call("agent_submit", { text, mode, context });
   } catch (e) {
     appendSystem(String(e), "发送失败");
   }
