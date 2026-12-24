@@ -43,7 +43,7 @@ impl Default for GaiaCppConfig {
     fn default() -> Self {
         Self {
             binary: String::new(),
-            managed_version: "0.28.0".into(),
+            managed_version: "0.28.2".into(),
             provider: "deepseek".into(),
             model: "deepseek-flash".into(),
             base_url: "https://api.deepseek.com/v1".into(),
@@ -284,7 +284,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            version: 3,
+            version: 4,
             core: "gaiacpp".into(),
             pi: PiConfig::default(),
             gaiacpp: GaiaCppConfig::default(),
@@ -384,6 +384,16 @@ pub fn load(root: &Path) -> AppConfig {
                     cfg.gaiacpp.effort = "high".into();
                 }
             }
+            // v3 及以前内置 gaiacpp 默认 0.28.0；v4 起内置 0.28.2（修复 sidecar 忽略 --native-tools）。
+            // 只迁移仍在使用内置默认版本的配置，不覆盖自定义 binary 或显式指定的其它版本。
+            if cfg.version < 4 {
+                cfg.version = 4;
+                if cfg.gaiacpp.binary.trim().is_empty()
+                    && cfg.gaiacpp.managed_version.trim() == "0.28.0"
+                {
+                    cfg.gaiacpp.managed_version = "0.28.2".into();
+                }
+            }
             cfg.gaiacpp.normalize_approval_mode();
             if cfg.core.trim() != "pi" && cfg.core.trim() != "gaiacpp" {
                 tracing::warn!(
@@ -474,8 +484,9 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str("{}").expect("empty config should use defaults");
         assert!(!cfg.system.autostart);
         assert_eq!(cfg.core, "gaiacpp");
-        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.version, 4);
         assert_eq!(cfg.gaiacpp.effort, "high");
+        assert_eq!(cfg.gaiacpp.managed_version, "0.28.2");
     }
 
     #[test]
@@ -507,7 +518,7 @@ mod tests {
         assert_eq!(cfg.agent.session_id, "pi-session");
         assert_eq!(cfg.agent.default_model, "pi-model");
         assert_eq!(cfg.gaiacpp.model, "deepseek-chat");
-        assert_eq!(cfg.gaiacpp.managed_version, "0.28.0");
+        assert_eq!(cfg.gaiacpp.managed_version, "0.28.2");
         assert_eq!(cfg.gaiacpp.base_url, "https://api.deepseek.com/v1");
         assert_eq!(cfg.resolve_workspace(Path::new("root")), PathBuf::from("pi-work"));
         assert_eq!(
@@ -549,10 +560,11 @@ mod tests {
         )
         .expect("write v1 config");
         let loaded = load(&dir.0);
-        assert_eq!(loaded.version, 3);
+        assert_eq!(loaded.version, 4);
         assert_eq!(loaded.core, "gaiacpp");
         assert_eq!(loaded.agent.session_id, "keep-me");
         assert_eq!(loaded.gaiacpp.effort, "high");
+        assert_eq!(loaded.gaiacpp.managed_version, "0.28.2");
 
         // v2 中显式选择 pi 不再被迁移覆盖。
         fs::write(
@@ -562,8 +574,9 @@ mod tests {
         .expect("write v2 config");
         let loaded_v2 = load(&dir.0);
         assert_eq!(loaded_v2.core, "pi");
-        assert_eq!(loaded_v2.version, 3);
+        assert_eq!(loaded_v2.version, 4);
         assert_eq!(loaded_v2.gaiacpp.effort, "high");
+        assert_eq!(loaded_v2.gaiacpp.managed_version, "0.28.2");
 
         // v3 里显式清空 effort 仍可用于关闭 --effort。
         fs::write(
@@ -573,6 +586,38 @@ mod tests {
         .expect("write v3 config");
         let loaded_v3 = load(&dir.0);
         assert_eq!(loaded_v3.gaiacpp.effort, "");
+        assert_eq!(loaded_v3.version, 4);
+        assert_eq!(loaded_v3.gaiacpp.managed_version, "0.28.2");
+
+        // v3 仍在使用内置默认 0.28.0 时一次性升级到内置 0.28.2。
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":3,"core":"gaiacpp","gaiacpp":{"managedVersion":"0.28.0","effort":"high"}}"#,
+        )
+        .expect("write v3 default-version config");
+        let loaded_v3_default = load(&dir.0);
+        assert_eq!(loaded_v3_default.version, 4);
+        assert_eq!(loaded_v3_default.gaiacpp.managed_version, "0.28.2");
+
+        // 指定了自定义 binary 的 v3 配置不改写它期望的版本。
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":3,"core":"gaiacpp","gaiacpp":{"binary":"C:\\custom\\gaiacpp.exe","managedVersion":"0.28.0"}}"#,
+        )
+        .expect("write v3 custom-binary config");
+        let loaded_v3_custom = load(&dir.0);
+        assert_eq!(loaded_v3_custom.version, 4);
+        assert_eq!(loaded_v3_custom.gaiacpp.managed_version, "0.28.0");
+
+        // v4 中显式固定 0.28.0 不再被迁移覆盖。
+        fs::write(
+            config_path(&dir.0),
+            r#"{"version":4,"core":"gaiacpp","gaiacpp":{"managedVersion":"0.28.0"}}"#,
+        )
+        .expect("write v4 pinned-version config");
+        let loaded_v4_pinned = load(&dir.0);
+        assert_eq!(loaded_v4_pinned.version, 4);
+        assert_eq!(loaded_v4_pinned.gaiacpp.managed_version, "0.28.0");
     }
 
     #[test]

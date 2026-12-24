@@ -160,3 +160,12 @@ zip `8fa892e5…c701a`、exe `5ba83ded…8d3f2`。密钥只通过子进程环境
 以下任一情况成立就保留 Pi 为默认内核并停下：DeepSeek 原生工具调用经上述参数仍不可用；
 stdio 协议在 v0.28.0 的 Windows 二进制上不稳定；审批 / 取消无法可靠闭环；或接入后安装包与内存
 收益明显低于 Pi 路径。
+
+## 2026-12-24 内核升级：gaiacpp 0.28.2 本地补丁版
+
+- 问题：v0.28.0 与 v0.28.2-rc12 的 daemon sidecar 不读取 `--native-tools`，退回文本 JSON 工具协议；设置 `reasoning_effort`（如 `high`）后，官方 DeepSeek 与 OpenCode Go 多步工具调用会漂移输出 DSML 原始标记，gaiacpp 当正文透传、工具不执行。完整分析与上游方案见 `docs/gaiacpp-daemon-native-tools.md`。
+- 修复：本地基于 amd/gaia `bc029febf` 打补丁编译 `gaiacpp 0.28.2`，daemon 读取 `--native-tools auto|always|never` 并在每轮应用显式值；新增 `GAIA_RESEND_REASONING=0|1` 使原生工具调用轮次回传 `reasoning_content`。
+- 内置：`src-tauri/resources/gaiacpp.exe`（12,327,936 字节，SHA-256 `8eb4a5ab…93356`）为动态链接构建，同时内置 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 及 OpenSSL/zlib 许可证；首次启动解压到 `<数据目录>/runtime/gaiacpp/0.28.2/` 并设为 Medium 完整性。
+- 配置：内置默认 `gaiacpp.managedVersion` 升为 `0.28.2`，配置版本升为 v4；v3 及以前仍使用内置默认 `0.28.0` 且 `binary` 为空的配置一次性迁移到 `0.28.2`，自定义 `binary` 或显式固定的其它版本不覆盖。
+- 验收：Rust 41 项测试通过（含解压内置 exe+DLL 并执行 `--version`）；真实 sidecar + 官方 DeepSeek `deepseek-flash` + `effort=high` 单步与多步巡检（此前必现泄漏的 prompt）全部原生 `tool_calls` 执行成功、无原始 DSML 输出；默认不传 `--native-tools` 时仍保持 `Auto` 旧行为。OpenCode Go 因 402 额度未复测。
+- 构建验证（2026-12-24）：`npm run typecheck`、`npm test`（44 项）、`cargo check`、`cargo test`（41 项，含解压内置 exe+DLL 并 `--version`）通过；按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功：`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.46 MiB（34,040,088 字节，SHA-256 `e78c3456e8ca965399fc2f37dc85b1c4736897ca163e6193a580d690694443a1`），`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.87 MiB（9,303,008 字节，SHA-256 `d1aeea8d9d2ba961ee2505dd7fe86676fbbac3ec6fa784f129df8c38186a97cc`）；四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性，主程序含 `C:\cargo\registry\src` 且不含构建账户 `.cargo` 路径。用临时数据目录与旧版 v3 配置（`managedVersion: 0.28.0`）实际启动 `release/jian-pi.exe`：成功解压 `runtime/gaiacpp/0.28.2/gaiacpp.exe` 与 3 个 DLL，并拉起 sidecar（命令行含 `--native-tools always --effort high`）。

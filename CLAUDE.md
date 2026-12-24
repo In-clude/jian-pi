@@ -10,7 +10,7 @@
 简 Pi（JianPi）是一个 Windows 桌面 AI Agent：
 
 - **双内核，都可选但都不可修改**：默认是 `gaiacpp`（amd/gaia 的 C++17 agent core，由宿主启动 loopback HTTP+SSE sidecar，
-  内置 v0.28.0 Windows 二进制并嵌入主程序）；Pi（`@earendil-works/pi-coding-agent`，RPC 子进程）保留为可选内核。
+  内置 v0.28.2 Windows 二进制并嵌入主程序）；Pi（`@earendil-works/pi-coding-agent`，RPC 子进程）保留为可选内核。
   两者只通过线协议接入，不 fork/patch 上游源码
 - **Tauri 2 + Preact** 提供单窗口界面
 - 体积尽量小、可后台运行、可维护其他 Agent
@@ -54,7 +54,7 @@
 | `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
 | `src-tauri/src/gaiacpp.rs` | gaiacpp daemon sidecar 子进程、loopback HTTP+SSE、审批/超时、取消、进程监督 |
 | `src-tauri/src/voice.rs` | DeepSeek 在线 ASR/TTS 客户端、探针、语音配置状态 |
-| `src-tauri/resources/gaiacpp.exe` | 内置 gaiacpp v0.28.0 Windows x64 二进制（`include_bytes!` 嵌入主程序，MIT） |
+| `src-tauri/resources/gaiacpp.exe` | 内置 gaiacpp v0.28.2 Windows x64 二进制（本地补丁版，`include_bytes!` 嵌入主程序，MIT）；同目录 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 为随附运行时依赖 |
 | `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
 | `src-tauri/src/tray.rs` | 原生 Win32 托盘 |
 | `src-tauri/src/config.rs` | 配置、数据目录、原子保存 |
@@ -157,7 +157,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - 会话：`/new` 生成新 session_id；不调用 Pi `get_messages`，也不重放工具操作。前端只持久化展示历史，提交时将用户/助手正文作为上下文；思考、审批与工具内容不发送。重启后前端上下文可恢复，sidecar 内部 session 状态不会跨进程重启恢复
 - 兼容桥：OpenCode `x-opencode-session` 代理与 `web_search` 搜索桥随 gaiacpp 子进程生命周期创建/释放；API Key 只注入子进程环境
 - 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`，并把 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`（启动前自动创建，配合 `--allow-dir` 让 bash/脚本可写临时目录）；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
-- 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.0 二进制在首次使用时从主程序解压到托管路径，不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`
+- 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.2 本地补丁版二进制在首次使用时从主程序解压到托管路径，并同目录解压 OpenSSL/zlib 运行时 DLL（均设为 Medium 完整性），不随包另带外部文件；启动前执行 `--version` 校验 `gaiacpp.managedVersion`。该补丁版让 sidecar 实际应用 `--native-tools always` 并支持 `GAIA_RESEND_REASONING=1`；旧配置 v3 中仍使用内置默认 `managedVersion: "0.28.0"` 且 `binary` 为空的会在加载时一次性迁移为 `0.28.2`（配置 v4），自定义 `binary` 或显式固定的版本不覆盖。内置动态 DLL 的哈希与许可证见 `src-tauri/resources/README.md`
 - provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
 - 审批：`gaiacpp.approvalMode` 默认 `manual`，宿主记录待审批 `confirm_id`，用户回执或 5 分钟超时后发送 `tool_decision` 并发 `approval_resolved`；`final`/`error`/进程退出/停止时清理剩余审批。`/approval auto`（或标题栏审批标签）把模式写回配置并立即自动允许当前待审批项，之后新的 `needs_confirmation` 直接回执 `allow`、发 `approval_resolved(reason=auto)`；`/approval manual` 切回逐次审批。`/approval` 属于 gaiacpp 开放命令，Pi 下说明仅 gaiacpp 可用
 - `web_search`：gaiacpp 0.28.0 只请求 DuckDuckGo HTML，连接失败也不会回退；宿主在专用回环地址 `127.66.66.66` 启动本地搜索桥，通过子进程环境 `GAIA_WEB_SEARCH_URL` 与 `GAIA_WEB_ALLOWED_HOSTS` 注入（已有的 ALLOWED_HOSTS 保留）；宿主环境已显式设置非空 `GAIA_WEB_SEARCH_URL` 时不启动搜索桥。搜索桥随 gaiacpp 进程启停。代理优先级：`webSearch.proxy`（由 `/proxy` 设置：空值自动检测、`direct` 强制直连、HTTP(S) URL 指定代理）→ 自动检测时的 `JIANPI_WEBSEARCH_PROXY`（`direct`/`off`/`none` 强制直连）→ `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理；有代理时所有出站搜索只走该 HTTP(S) 代理（先经代理转发 DuckDuckGo HTML，失败再经代理用 Bing），无代理时直连 Bing 并转成 DuckDuckGo HTML；不支持 SOCKS，代理 URL 不能内嵌账号密码或带路径
@@ -223,7 +223,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 ## 11. 分阶段范围
 
 - **Phase 0/1（当前基础）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
-- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（loopback HTTP+SSE sidecar）为默认内核，内置 v0.28.0 二进制；宿主直接启动 sidecar，不依赖外部 GAIA daemon；Pi RPC 路径保留为可选内核，不删除。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
+- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（loopback HTTP+SSE sidecar）为默认内核，内置 v0.28.2 本地补丁版二进制（daemon 支持显式 `--native-tools` 与 `GAIA_RESEND_REASONING`）；宿主直接启动 sidecar，不依赖外部 GAIA daemon；Pi RPC 路径保留为可选内核，不删除。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
 - **Phase 2（已完成）**：DeepSeek 在线 ASR/TTS（`/v1/tools/asr`、`/v1/tools/tts`）、圆球四态（idle/listening/thinking/speaking）、`/voice` 语音开关/音色/自动朗读/探针；不做本地/系统 TTS 回退
 - **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）
