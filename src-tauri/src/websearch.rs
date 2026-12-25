@@ -25,14 +25,83 @@ const BING_SEARCH_URL: &str = "https://cn.bing.com/search";
 const BING_FALLBACK_SEARCH_URL: &str = "https://www.bing.com/search";
 const DUCKDUCKGO_HTML_URL: &str = "https://html.duckduckgo.com/html/";
 const DUCKDUCKGO_LITE_URL: &str = "https://lite.duckduckgo.com/lite/";
+const SO360_SEARCH_URL: &str = "https://www.so.com/s";
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_RESULTS: usize = 10;
 
-#[derive(Clone)]
+// 上游搜索对自动化请求很敏感：DuckDuckGo 在没有节流时很快返回人机验证（HTTP 202），
+// 之前 gaiacpp 自己的 1.5 秒/次节流只对 duckduckgo.com 生效，经过本地桥就不再生效。
+const DDG_MIN_INTERVAL: Duration = Duration::from_millis(1500);
+const DDG_COOLDOWN_MIN: Duration = Duration::from_secs(60);
+const DDG_COOLDOWN_MAX: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Clone, Default)]
 struct Upstreams {
     bing: Vec<String>,
     duckduckgo: Vec<String>,
+    /// 360 搜索（so.com）：DuckDuckGo 被限流时中文查询的兜底。
+    so360: Vec<String>,
+}
+
+#[derive(Default)]
+struct DdgGate {
+    last_request: Option<std::time::Instant>,
+    cooldown_until: Option<std::time::Instant>,
+    blocked_in_a_row: u32,
+}
+
+type SearchGate = Arc<std::sync::Mutex<DdgGate>>;
+
+fn is_ddg_cooling_down(gate: &SearchGate) -> bool {
+    let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .cooldown_until
+        .map(|until| std::time::Instant::now() < until)
+        .unwrap_or(false)
+}
+
+/// Wait for the next paced DuckDuckGo slot; false means DuckDuckGo is cooling down
+/// after a bot check and must be left alone for now.
+async fn wait_for_ddg_slot(gate: &SearchGate) -> bool {
+    let wait = {
+        let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some(until) = guard.cooldown_until {
+            if now < until {
+                return false;
+            }
+            guard.cooldown_until = None;
+        }
+        let slot = match guard.last_request {
+            Some(last) if last + DDG_MIN_INTERVAL > now => last + DDG_MIN_INTERVAL,
+            _ => now,
+        };
+        guard.last_request = Some(slot);
+        slot.saturating_duration_since(now)
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+    true
+}
+
+fn ddg_succeeded(gate: &SearchGate) {
+    let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    guard.blocked_in_a_row = 0;
+    guard.cooldown_until = None;
+}
+
+fn ddg_blocked(gate: &SearchGate, retry_after: Option<Duration>) {
+    let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let doublings = guard.blocked_in_a_row.min(4);
+    let wait = retry_after
+        .unwrap_or(DDG_COOLDOWN_MIN)
+        .max(Duration::from_secs(DDG_COOLDOWN_MIN.as_secs() << doublings))
+        .min(DDG_COOLDOWN_MAX);
+    guard.blocked_in_a_row = guard.blocked_in_a_row.saturating_add(1);
+    guard.cooldown_until = Some(std::time::Instant::now() + wait);
+    tracing::warn!("web_search: DuckDuckGo 要求人机验证或暂时不可用，{wait:?} 内不再请求它");
 }
 
 pub struct SearchBridge {
@@ -65,6 +134,7 @@ impl SearchBridge {
                     DUCKDUCKGO_HTML_URL.to_string(),
                     DUCKDUCKGO_LITE_URL.to_string(),
                 ],
+                so360: vec![SO360_SEARCH_URL.to_string()],
             },
             resolved.url,
         )
@@ -99,6 +169,7 @@ impl SearchBridge {
             Upstreams {
                 bing: endpoints,
                 duckduckgo: Vec::new(),
+                so360: Vec::new(),
             },
             None,
         )
@@ -129,6 +200,8 @@ impl SearchBridge {
         };
         let proxy_client = Arc::new(RwLock::new(initial_proxy));
         let task_proxy_client = Arc::clone(&proxy_client);
+        let gate: SearchGate = Arc::new(std::sync::Mutex::new(DdgGate::default()));
+        let task_gate = Arc::clone(&gate);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             loop {
@@ -139,8 +212,9 @@ impl SearchBridge {
                             let direct = direct.clone();
                             let proxy_client = Arc::clone(&task_proxy_client);
                             let upstreams = upstreams.clone();
+                            let gate = Arc::clone(&task_gate);
                             tokio::spawn(async move {
-                                handle_connection(stream, direct, proxy_client, upstreams).await;
+                                handle_connection(stream, direct, proxy_client, upstreams, gate).await;
                             });
                         }
                         Err(_) => break,
@@ -408,6 +482,7 @@ async fn handle_connection(
     direct: reqwest::Client,
     proxy_client: Arc<RwLock<Option<reqwest::Client>>>,
     upstreams: Upstreams,
+    gate: SearchGate,
 ) {
     let (method, target, _headers, body) = match read_http_request(&mut stream).await {
         Ok(request) => request,
@@ -433,7 +508,7 @@ async fn handle_connection(
         return;
     };
     let active_proxy = proxy_client.read().ok().and_then(|guard| guard.clone());
-    match search_html(&direct, active_proxy.as_ref(), &upstreams, &query).await {
+    match search_html(&direct, active_proxy.as_ref(), &upstreams, &gate, &query).await {
         Ok(html) => {
             let _ = write_response(&mut stream, 200, "OK", &html).await;
         }
@@ -452,24 +527,68 @@ async fn search_html(
     direct: &reqwest::Client,
     proxy_client: Option<&reqwest::Client>,
     upstreams: &Upstreams,
+    gate: &SearchGate,
     query: &str,
 ) -> Result<String, String> {
-    if let Some(client) = proxy_client {
-        if !upstreams.duckduckgo.is_empty() {
+    let client = proxy_client.unwrap_or(direct);
+    let mut failures: Vec<String> = Vec::new();
+
+    // DuckDuckGo 仍是配置了代理时的首选（直连在部分网络不可达）；节流和冷却只作用于它。
+    if proxy_client.is_some() && !upstreams.duckduckgo.is_empty() {
+        if is_ddg_cooling_down(gate) {
+            failures.push("DuckDuckGo 冷却中（之前被人机验证拦过）".to_string());
+        } else if wait_for_ddg_slot(gate).await {
             if let Some(html) = duckduckgo_through_proxy(client, &upstreams.duckduckgo, query).await {
+                ddg_succeeded(gate);
                 return Ok(html);
             }
-            tracing::debug!(
-                "web_search: DuckDuckGo through the proxy gave no usable page; trying Bing through the proxy"
-            );
+            ddg_blocked(gate, None);
+            failures.push("DuckDuckGo 被人机验证或暂时不可用".to_string());
         }
-        let hits = search(client, &upstreams.bing, query)
-            .await
-            .map_err(|e| format!("代理搜索失败：{e}"))?;
-        return Ok(render_search_html(&hits));
     }
-    let hits = search(direct, &upstreams.bing, query).await?;
-    Ok(render_search_html(&hits))
+
+    // 中文查询先试 360：Bing 的 HTML 结果在中英文查询上都出现过与查询词完全无关的
+    // “成功”响应；360 对中文生活类查询更稳定。英文查询仍先试 Bing。
+    let engines: &[&str] = if contains_cjk(query) {
+        &["so360", "bing"]
+    } else {
+        &["bing", "so360"]
+    };
+    for engine in engines {
+        match *engine {
+            "so360" if !upstreams.so360.is_empty() => {
+                match search_so360(client, &upstreams.so360, query).await {
+                    Ok(hits) => {
+                        let kept = relevant_hits(query, hits);
+                        if !kept.is_empty() {
+                            return Ok(render_search_html(&kept));
+                        }
+                        failures.push("360 搜索没有返回与查询相关的结果".to_string());
+                    }
+                    Err(e) => failures.push(format!("360 搜索失败：{e}")),
+                }
+            }
+            "bing" if !upstreams.bing.is_empty() => {
+                match search(client, &upstreams.bing, query).await {
+                    Ok(hits) => {
+                        let kept = relevant_hits(query, hits);
+                        if !kept.is_empty() {
+                            return Ok(render_search_html(&kept));
+                        }
+                        failures.push("Bing 只返回了与查询无关的结果".to_string());
+                    }
+                    Err(e) => failures.push(format!("Bing 搜索失败：{e}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if failures.is_empty() {
+        Err("没有可用的搜索上游".to_string())
+    } else {
+        Err(format!("没有可用的搜索结果（已丢弃无关结果）：{}", failures.join("；")))
+    }
 }
 
 fn is_duckduckgo_challenge(html: &str) -> bool {
@@ -605,6 +724,7 @@ fn url_encode(text: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
 struct SearchHit {
     title: String,
     url: String,
@@ -671,6 +791,102 @@ async fn search(
     } else {
         Err(last_error)
     }
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_char)
+}
+
+/// 把查询拆成用于相关性核对的“词”：按空白和标点切分，英文词整体匹配，
+/// 中文词额外加入二元字组以便“为什么天空是蓝色的”这种连写查询也能命中。
+fn query_term_groups(query: &str) -> Vec<Vec<String>> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for c in query.chars() {
+        if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
+            current.extend(c.to_lowercase());
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+
+    let mut groups = Vec::new();
+    for word in words {
+        let chars: Vec<char> = word.chars().collect();
+        // 单个拉丁字母在几乎任何页面里都能匹配到，不能当作有效证据。
+        if !chars.iter().any(|c| is_cjk_char(*c)) && chars.len() < 2 {
+            continue;
+        }
+        let mut members = vec![word.clone()];
+        if chars.len() >= 2 && chars.iter().any(|c| is_cjk_char(*c)) {
+            for pair in chars.windows(2) {
+                if pair.iter().any(|c| is_cjk_char(*c)) {
+                    members.push(pair.iter().collect());
+                }
+            }
+        }
+        groups.push(members);
+    }
+    groups
+}
+
+fn group_matches(group: &[String], text: &str) -> bool {
+    if text.contains(&group[0]) {
+        return true;
+    }
+    if group.len() <= 1 {
+        return false;
+    }
+    // 连写中文查询往往没有原样出现在标题里；至少命中两个二元字组才算相关，
+    // 避免只沾到“广州”或“天气”一个词的泛化页面被当成结果。
+    let matches = group[1..].iter().filter(|part| text.contains(part.as_str())).count();
+    matches >= (group.len() - 1).min(2)
+}
+
+fn relevant_hits(query: &str, hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let groups = query_term_groups(query);
+    if groups.is_empty() {
+        return hits.into_iter().take(MAX_RESULTS).collect();
+    }
+    // 两个词以内必须全部命中；更长的查询至少覆盖一半的词才算相关。
+    // 例如“北京 天气 今天”只沾到“北京”的泛化百科页通不过，而“北京天气预报”页面
+    // 能同时命中北京、天气、今天；“澳门 必去景点 推荐 攻略”只命中澳门+攻略的
+    // 攻略页仍可保留（4 个词命中 2 个）。
+    let required = if groups.len() <= 2 {
+        groups.len()
+    } else {
+        (groups.len() + 1) / 2
+    };
+    let total = hits.len();
+    let kept: Vec<SearchHit> = hits
+        .into_iter()
+        .filter(|hit| {
+            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase();
+            groups.iter().filter(|group| group_matches(group, &text)).count() >= required
+        })
+        .take(MAX_RESULTS)
+        .collect();
+    if kept.is_empty() && total > 0 {
+        tracing::debug!(
+            "web_search: dropped {total} unrelated results for query {query:?}"
+        );
+    }
+    kept
 }
 
 fn attr_value(tag: &str, name: &str) -> Option<String> {
@@ -952,6 +1168,167 @@ fn parse_bing_results(html: &str) -> Vec<SearchHit> {
     hits
 }
 
+async fn search_so360(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    query: &str,
+) -> Result<Vec<SearchHit>, String> {
+    let mut last_error = "没有可用的 360 搜索端点".to_string();
+    let mut any_answered = false;
+    for endpoint in endpoints {
+        let mut url = endpoint.clone();
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str("q=");
+        url.push_str(&url_encode(query));
+        let response = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+            .send()
+            .await;
+        let response = match response {
+            Ok(r) => r,
+            Err(e) => {
+                last_error = format!("无法请求 {endpoint}：{}", describe_error(&e));
+                continue;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            last_error = format!("{endpoint} 返回 HTTP {status}");
+            continue;
+        }
+        let html = match response.text().await {
+            Ok(html) => html,
+            Err(e) => {
+                last_error = format!("读取 {endpoint} 响应失败：{}", describe_error(&e));
+                continue;
+            }
+        };
+        any_answered = true;
+        if html.len() < 20000
+            && (html.contains("安全验证") || html.contains("验证码") || html.contains("captcha"))
+        {
+            last_error = format!("{endpoint} 要求安全验证");
+            continue;
+        }
+        let hits = parse_so360_results(&html);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        last_error = format!("{endpoint} 返回的页面里没有找到搜索结果");
+    }
+    if any_answered {
+        Ok(Vec::new())
+    } else {
+        Err(last_error)
+    }
+}
+
+fn so360_result_url(open_tag: &str) -> Option<String> {
+    let raw = attr_value(open_tag, "data-mdurl")?;
+    let url = html_to_text(&raw).trim().to_string();
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// 在 `segment` 里找第一个 class 含 `class_name` 的元素，返回去掉标签后的文本。
+fn first_inner_text_by_class(segment: &str, class_name: &str) -> Option<String> {
+    let low = segment.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = low[from..].find("class=") {
+        let value_start = from + rel + "class=".len();
+        let rest = &segment[value_start..];
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            from = value_start;
+            continue;
+        }
+        let Some(end_rel) = rest[1..].find(quote) else { break };
+        let value_end = value_start + 1 + end_rel;
+        let classes = &segment[value_start + 1..value_end];
+        from = value_end + 1;
+        if !classes.split_whitespace().any(|c| c == class_name) {
+            continue;
+        }
+        let Some(lt) = segment[..value_start].rfind('<') else { continue };
+        let Some(gt_rel) = segment[lt..].find('>') else { continue };
+        let gt = lt + gt_rel;
+        let name: String = segment[lt + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(text) = inner_text(segment, gt + 1, &format!("</{name}")) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_so360_item(segment: &str) -> Option<SearchHit> {
+    let low = segment.to_ascii_lowercase();
+    let h3 = low.find("<h3")?;
+    let h3_end = low[h3..].find('>')? + h3;
+    let heading_tag = &segment[h3..=h3_end];
+    if !attr_value(heading_tag, "class")
+        .map(|classes| classes.split_whitespace().any(|c| c == "res-title"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let h3_close = low[h3_end..].find("</h3>")? + h3_end;
+    let heading = &segment[h3_end + 1..h3_close];
+    let a = heading.find("<a")?;
+    let a_end = heading[a..].find('>')? + a;
+    let url = so360_result_url(&heading[a..=a_end])?;
+    let title = inner_text(heading, a_end + 1, "</a>")?;
+    if title.is_empty() {
+        return None;
+    }
+    let snippet = first_inner_text_by_class(segment, "res-desc")
+        .or_else(|| first_inner_text_by_class(segment, "res-list-summary"))
+        .unwrap_or_default();
+    Some(SearchHit { title, url, snippet })
+}
+
+fn parse_so360_results(html: &str) -> Vec<SearchHit> {
+    let low = html.to_ascii_lowercase();
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find("<li") {
+        let start = pos + rel;
+        let Some(close_rel) = low[start..].find('>') else { break };
+        let close = start + close_rel;
+        if has_class(&html[start..=close], "res-list") {
+            starts.push((start, close + 1));
+        }
+        pos = close + 1;
+    }
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, (_, after_open)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map(|(s, _)| *s).unwrap_or(html.len());
+        if let Some(hit) = parse_so360_item(&html[*after_open..end]) {
+            if seen.insert(hit.url.clone()) {
+                hits.push(hit);
+                if hits.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// 输出 gaiacpp `WebTools::parseSearchHtml` 认识的 DuckDuckGo 结果结构。
 fn render_search_html(hits: &[SearchHit]) -> String {
     let mut out = String::from(
@@ -983,22 +1360,22 @@ mod tests {
 
     const BING_FIXTURE: &str = "<html><body><ol id=\"b_results\">\
 <li class=\"b_algo\"><div class=\"b_tpcn\"><a href=\"https://ignored.example/\">ignored</a></div>\
-<h2><a href=\"https://example.com/a?x=1&amp;y=2\"><strong>Result</strong> A &amp; more</a></h2>\
-<div class=\"b_caption\"><p class=\"b_lineclamp2\">Snippet &quot;one&quot; &amp; two&hellip;<a class=\"b_algoReadMore\" href=\"https://example.com/a?x=1&amp;y=2\">阅读更多</a></p></div></li>\
-<li class=\"b_algo b_vtl_deeplinks\"><h2><a href=\"https://example.com/b\">Result B</a></h2>\
-<p class=\"b_lineclamp3\">Second <em>snippet</em></p></li>\
+<h2><a href=\"https://example.com/a?x=1&amp;y=2\"><strong>Result</strong> A &amp; more — bridge test</a></h2>\
+<div class=\"b_caption\"><p class=\"b_lineclamp2\">Snippet &quot;one&quot; &amp; two&hellip; bridge test<a class=\"b_algoReadMore\" href=\"https://example.com/a?x=1&amp;y=2\">阅读更多</a></p></div></li>\
+<li class=\"b_algo b_vtl_deeplinks\"><h2><a href=\"https://example.com/b\">Result B bridge test</a></h2>\
+<p class=\"b_lineclamp3\">Second <em>snippet</em> bridge test</p></li>\
 </ol></body></html>";
 
     #[test]
     fn parses_bing_results_into_title_url_and_snippet() {
         let hits = parse_bing_results(BING_FIXTURE);
         assert_eq!(hits.len(), 2, "expected two results");
-        assert_eq!(hits[0].title, "Result A & more");
+        assert_eq!(hits[0].title, "Result A & more — bridge test");
         assert_eq!(hits[0].url, "https://example.com/a?x=1&y=2");
-        assert_eq!(hits[0].snippet, "Snippet \"one\" & two…");
-        assert_eq!(hits[1].title, "Result B");
+        assert_eq!(hits[0].snippet, "Snippet \"one\" & two… bridge test");
+        assert_eq!(hits[1].title, "Result B bridge test");
         assert_eq!(hits[1].url, "https://example.com/b");
-        assert_eq!(hits[1].snippet, "Second snippet");
+        assert_eq!(hits[1].snippet, "Second snippet bridge test");
     }
 
     #[test]
@@ -1010,6 +1387,81 @@ mod tests {
         .unwrap();
         assert_eq!(url, "https://example.com/redirect");
         assert!(normalize_bing_url("javascript:alert(1)").is_none());
+    }
+
+    const SO360_FIXTURE: &str = "<html><body><ul class=\"result\">\
+<li class=\"res-list\"><h3 class=\"g-title\"><a href=\"http://tianqi.so.com/weather/1\">天气卡片</a></h3></li>\
+<li class=\"res-list referer-news-flow\" data-result-type=\"normal\"><h3 class=\"res-title \"> <a href=\"https://www.so.com/link?m=x\" data-mdurl=\"https://example.com/weather?x=1&amp;y=2\" rel=\"noopener\"><em>广州天气</em>预报</a></h3><p class=\"res-desc\"><span class=\"gray\">3天前</span><span data-result-summary><em>广州</em>今明两天<em>天气</em>...</span></p></li>\
+<li class=\"res-list referer-news-flow\" data-result-type=\"normal\"><h3 class=\"res-title \"><a href=\"https://www.so.com/link?m=y\" data-mdurl=\"https://example.com/other\">Other result</a></h3><p><span class=\"res-list-summary\" data-result-summary>Some summary</span></p></li>\
+</ul></body></html>";
+
+    #[test]
+    fn parses_so360_organic_results_and_skips_widgets() {
+        let hits = parse_so360_results(SO360_FIXTURE);
+        assert_eq!(hits.len(), 2, "expected two organic results: {hits:?}");
+        assert_eq!(hits[0].title, "广州天气预报");
+        assert_eq!(hits[0].url, "https://example.com/weather?x=1&y=2");
+        assert!(hits[0].snippet.contains("今明两天天气"), "{:?}", hits[0].snippet);
+        assert_eq!(hits[1].title, "Other result");
+        assert_eq!(hits[1].url, "https://example.com/other");
+        assert_eq!(hits[1].snippet, "Some summary");
+    }
+
+    #[test]
+    fn relevance_filter_drops_results_unrelated_to_the_query() {
+        let hit = |title: &str, snippet: &str, url: &str| SearchHit {
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: snippet.to_string(),
+        };
+        // 实际故障：查“广州 天气预报”返回 Twitch 直播页面。
+        let twitch = vec![hit(
+            "正在 Twitch 上直播",
+            "Twitch 是一种交互式直播服务，内容涵盖游戏、娱乐、体育、音乐等。",
+            "https://www.twitch.tv/?lang=zh-CN",
+        )];
+        assert!(relevant_hits("广州 天气预报", twitch).is_empty());
+        // 实际故障：查“北京 天气 今天”只返回泛化的北京百科页。
+        let generic_beijing = vec![hit(
+            "北京市 - 维基百科，自由的百科全书",
+            "北京市，简称“京”，旧称幽州、燕京、北平，是中华人民共和国的首都。",
+            "https://zh.wikipedia.org/wiki/%E5%8C%97%E4%BA%AC%E5%B8%82",
+        )];
+        assert!(relevant_hits("北京 天气 今天", generic_beijing).is_empty());
+
+        let weather = vec![hit(
+            "广州天气预报,广州7天天气预报",
+            "广州今天多云，未来一周天气晴好。",
+            "https://www.weather.com.cn/weather/101280101.shtml",
+        )];
+        assert_eq!(relevant_hits("广州 天气预报", weather.clone()).len(), 1);
+        let beijing_weather = vec![hit(
+            "北京天气预报_15天",
+            "北京今天天气晴，最高气温 2℃，明后天转冷。",
+            "https://www.weather.com.cn/weather/101010100.shtml",
+        )];
+        assert_eq!(relevant_hits("北京 天气 今天", beijing_weather).len(), 1);
+        // 连写中文查询没有空白分词，靠二元字组命中。
+        assert_eq!(
+            relevant_hits(
+                "为什么天空是蓝色的",
+                vec![hit("天空为什么是蓝色的?", "瑞利散射让蓝光更容易被散射。", "https://example.com/sky")]
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn duckduckgo_gate_cools_down_after_a_challenge() {
+        let gate: SearchGate = Arc::new(std::sync::Mutex::new(DdgGate::default()));
+        assert!(!is_ddg_cooling_down(&gate));
+        assert!(wait_for_ddg_slot(&gate).await);
+        ddg_blocked(&gate, None);
+        assert!(is_ddg_cooling_down(&gate));
+        assert!(!wait_for_ddg_slot(&gate).await);
+        ddg_succeeded(&gate);
+        assert!(!is_ddg_cooling_down(&gate));
     }
 
     #[test]
@@ -1119,6 +1571,7 @@ mod tests {
             Upstreams {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+                so360: Vec::new(),
             },
             Some(format!("http://{proxy_addr}")),
         )
@@ -1169,6 +1622,76 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    /// DuckDuckGo 被人机验证拦住时，桥要转到 360 搜索；冷却期间不要再次骚扰 DuckDuckGo。
+    #[tokio::test]
+    async fn bridge_falls_back_to_so360_when_duckduckgo_is_challenged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHALLENGE: &str = "<html><body>bots use duckduckgo too</body></html>";
+        const SO360_BRIDGE: &str = "<html><body><ul class=\"result\">\
+<li class=\"res-list\"><h3 class=\"res-title\"><a href=\"https://www.so.com/link?m=x\" data-mdurl=\"https://example.com/bridge\">Bridge test 360 result</a></h3>\
+<p class=\"res-desc\">Bridge test answer from 360.</p></li>\
+</ul></body></html>";
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let ddg_calls = Arc::new(AtomicUsize::new(0));
+        let ddg_calls_mock = Arc::clone(&ddg_calls);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ddg_calls = Arc::clone(&ddg_calls_mock);
+                tokio::spawn(async move {
+                    let Ok((method, target, _headers, _body)) =
+                        read_http_request(&mut stream).await
+                    else {
+                        return;
+                    };
+                    let (status, body): (&str, &str) =
+                        if method == "GET" && target.starts_with("http://ddg.invalid/html/") {
+                            ddg_calls.fetch_add(1, Ordering::SeqCst);
+                            ("202 Accepted", CHALLENGE)
+                        } else if method == "GET" && target.starts_with("http://so.invalid/s?") {
+                            ("200 OK", SO360_BRIDGE)
+                        } else {
+                            ("400 Bad Request", "unexpected proxy request")
+                        };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let bridge = SearchBridge::start_with_config(
+            Upstreams {
+                bing: Vec::new(),
+                duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+                so360: vec!["http://so.invalid/s".to_string()],
+            },
+            Some(format!("http://{proxy_addr}")),
+        )
+        .await
+        .unwrap();
+
+        let text = post_bridge_form(&bridge.base_url, "q=bridge+test&b=").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(text.contains("Bridge test 360 result"), "response was {text}");
+        assert_eq!(ddg_calls.load(Ordering::SeqCst), 1, "DDG should be tried before the 360 fallback");
+
+        // DDG 还在冷却：第二次查询不应再去撞它。
+        let text = post_bridge_form(&bridge.base_url, "q=bridge+test&b=").await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(text.contains("Bridge test 360 result"), "response was {text}");
+        assert_eq!(ddg_calls.load(Ordering::SeqCst), 1, "DDG should stay untouched while cooling down");
+        proxy_task.abort();
+    }
+
     /// 已经运行中的搜索桥收到新代理设置后立即生效，不需要重启 gaiacpp。
     #[tokio::test]
     async fn bridge_set_proxy_updates_live_bridge_without_restart() {
@@ -1206,6 +1729,7 @@ mod tests {
             Upstreams {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+                so360: Vec::new(),
             },
             None,
         )
@@ -1284,13 +1808,13 @@ mod tests {
             text.contains("href=\"https://example.com/a?x=1&amp;y=2\""),
             "response was {text}"
         );
-        assert!(text.contains("Result A &amp; more"), "response was {text}");
+        assert!(text.contains("Result A &amp; more — bridge test"), "response was {text}");
         assert!(
             text.contains("class=\"result__snippet\""),
             "response was {text}"
         );
-        assert!(text.contains("Snippet &quot;one&quot; &amp; two…"), "response was {text}");
-        assert!(text.contains("Second snippet"), "response was {text}");
+        assert!(text.contains("Snippet &quot;one&quot; &amp; two… bridge test"), "response was {text}");
+        assert!(text.contains("Second snippet bridge test"), "response was {text}");
         mock.abort();
     }
 
@@ -1471,7 +1995,7 @@ mod tests {
             payload["result"]["results"][0]["url"],
             "https://example.com/a?x=1&y=2"
         );
-        assert_eq!(payload["result"]["results"][0]["title"], "Result A & more");
+        assert_eq!(payload["result"]["results"][0]["title"], "Result A & more — bridge test");
         mock.abort();
     }
 
@@ -1523,6 +2047,7 @@ mod tests {
             Upstreams {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
+                so360: Vec::new(),
             },
             Some(format!("http://{proxy_addr}")),
         )
@@ -1545,4 +2070,5 @@ mod tests {
             .unwrap_or(false));
         proxy_task.abort();
     }
+
 }
