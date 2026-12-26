@@ -54,9 +54,11 @@ export function Orb({ state, size = 44 }: { state: OrbState; size?: number }) {
         ctx.strokeStyle = hexA("#ffffff", 0.55);
         ctx.lineWidth = 1.4;
         const a0 = t * 2.2;
+        const ring = r * 0.62;
+        const step = (Math.PI * 2) / 3;
         for (let i = 0; i < 3; i += 1) {
           ctx.beginPath();
-          ctx.arc(size / 2, size / 2, r * (0.4 + i * 0.18), a0 + i * 1.7, a0 + i * 1.7 + 1.1);
+          ctx.arc(size / 2, size / 2, ring, a0 + i * step, a0 + i * step + 1.1);
           ctx.stroke();
         }
       } else if (state === "listening") {

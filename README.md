@@ -151,7 +151,7 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 ## 构建产物
 
 - 发布程序：`src-tauri/target/release/jian-pi.exe`、`release/jian-pi.exe`（32.55 MiB，34,134,808 字节，内含 gaiacpp v0.28.2 本地补丁版及其运行时 DLL，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`、`release/JianPi_0.1.0_x64-setup.exe`（8.89 MiB，9,319,848 字节）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`、`release/JianPi_0.1.0_x64-setup.exe`（8.89 MiB，9,326,576 字节）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`（均用本地开发证书 `JianPi Local Signing` 签名并设为 Medium 完整性）
 
 ## 代码签名

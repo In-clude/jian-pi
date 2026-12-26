@@ -287,7 +287,7 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 ### Build artifacts
 
 - Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.55 MiB (34,134,808 bytes), including the bundled gaiacpp v0.28.2 build and its runtime DLLs. Microsoft Edge WebView2 Runtime is still required.
-- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.89 MiB (9,319,848 bytes).
+- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.89 MiB (9,326,576 bytes).
 - The copies in `release/` are signed with the local development certificate `JianPi Local Signing` and set to Medium integrity.
 
 ## Repository layout
