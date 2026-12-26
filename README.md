@@ -1,5 +1,7 @@
 # 简 Pi（JianPi）
 
+[English](README.en.md) | 简体中文
+
 **项目目标：轻量化的个人电脑助手。**
 
 本仓库代码采用 [MIT 许可证](LICENSE)。内置的 `gaiacpp.exe` 等第三方组件保留各自原许可证（见 `src-tauri/resources/gaiacpp-LICENSE.md`）。
