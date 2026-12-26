@@ -1,18 +1,21 @@
 import { useEffect, useMemo, useRef } from "preact/hooks";
 import { filterCommands, type CommandSpec } from "../commands/registry";
+import type { CoreName } from "../types";
 
 export function SlashMenu({
   query,
+  core,
   active,
   onPick,
   onHover,
 }: {
   query: string;
+  core: CoreName;
   active: number;
   onPick: (cmd: CommandSpec) => void;
   onHover: (index: number) => void;
 }) {
-  const list = useMemo(() => filterCommands(query).slice(0, 12), [query]);
+  const list = useMemo(() => filterCommands(query, core).slice(0, 12), [query, core]);
   const activeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {

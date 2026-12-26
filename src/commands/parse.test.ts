@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseSlashCommand, tokenizeArgs } from "./parse";
-import { filterCommands, findCommand } from "./registry";
+import {
+  availableCommands,
+  commandSupportedByCore,
+  filterCommands,
+  findCommand,
+} from "./registry";
 
 describe("parseSlashCommand", () => {
   it("parses command and args", () => {
@@ -51,5 +56,20 @@ describe("command registry", () => {
 
   it("returns all commands for empty query", () => {
     expect(filterCommands("").length).toBeGreaterThan(10);
+  });
+
+  it("only offers commands supported by gaiacpp", () => {
+    const list = filterCommands("", "gaiacpp");
+    expect(list.length).toBeGreaterThan(0);
+    expect(list.every((c) => commandSupportedByCore(c.name, "gaiacpp"))).toBe(true);
+    expect(list.some((c) => c.name === "compact")).toBe(false);
+    expect(list.some((c) => c.name === "config")).toBe(false);
+    expect(availableCommands("pi").some((c) => c.name === "compact")).toBe(true);
+  });
+
+  it("does not match unsupported gaiacpp commands or summaries", () => {
+    expect(filterCommands("compact", "gaiacpp")).toEqual([]);
+    expect(filterCommands("模型", "gaiacpp").some((c) => c.name === "model")).toBe(true);
+    expect(filterCommands("模型", "gaiacpp").some((c) => c.name === "compact")).toBe(false);
   });
 });

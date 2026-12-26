@@ -52,7 +52,7 @@ The repository's code is licensed under the [MIT License](LICENSE). Bundled thir
 | `/resume`, `/compact`, `/bash`, `/tools`, `/commands` | Pi only | Pi session, context, shell, tool, and dynamic-command operations. |
 | `/pkg`, `/mcp`, `/login`, `/autostart` | Pi only | Pi CLI passthroughs and the Windows autostart toggle (off by default). |
 
-Application commands are executed by JianPi and are never forwarded to the model as prompts. In gaiacpp mode, any command outside its supported set returns a message that the gaiacpp core does not support it. `/browser`, `/self`, and `/agent` are placeholders for later phases, not working features. The application UI copy is currently in Chinese.
+Application commands are executed by JianPi and are never forwarded to the model as prompts. The slash menu only lists commands supported by the active core, so unsupported commands are hidden in gaiacpp mode; manually entering a command outside gaiacpp's supported set still returns a message that the gaiacpp core does not support it. `/browser`, `/self`, and `/agent` are placeholders for later phases, not working features. The application UI copy is currently in Chinese.
 
 ### Switching cores
 

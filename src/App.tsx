@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "preact/hooks";
 import {
   allCommands,
+  availableCommands,
   commandSupportedByCore,
   findCommand,
   unsupportedCoreMessage,
@@ -249,8 +250,7 @@ export function App() {
     switch (cmd.name) {
       case "help": {
         if (activeCore.value === "gaiacpp" && !args) {
-          const lines = allCommands()
-            .filter((c) => commandSupportedByCore(c.name, "gaiacpp"))
+          const lines = availableCommands("gaiacpp")
             .map((c) => `/${c.name}${c.args ? " " + c.args : ""} — ${c.summary}`)
             .join("\n");
           appendSystem(
@@ -788,7 +788,7 @@ export function App() {
     const dynamic = dynamicCommands.value.find((c) => c.name === parsed.name);
 
     if (!cmd && !dynamic) {
-      const suggestions = allCommands()
+      const suggestions = availableCommands(activeCore.value)
         .filter((c) => c.name.startsWith(parsed.name.slice(0, 2)) || c.name.includes(parsed.name))
         .slice(0, 5)
         .map((c) => `/${c.name}`);

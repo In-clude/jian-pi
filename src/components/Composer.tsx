@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { allCommands, filterCommands, findCommand, type CommandSpec } from "../commands/registry";
+import {
+  availableCommands,
+  filterCommands,
+  findCommand,
+  type CommandSpec,
+} from "../commands/registry";
 import { parseSlashCommand } from "../commands/parse";
-import { dictation, voiceEnabled, voiceListening } from "../store";
+import { activeCore, dictation, voiceEnabled, voiceListening } from "../store";
 import { SlashMenu } from "./SlashMenu";
 
 export function Composer({
@@ -17,17 +22,17 @@ export function Composer({
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   const query = text.startsWith("/") ? text.slice(1) : "";
+  const core = activeCore.value;
+  const list = useMemo(() => filterCommands(query, core).slice(0, 12), [query, core]);
   const menuOpen =
     text.startsWith("/") &&
     !menuDismissed &&
     !query.includes(" ") &&
-    filterCommands(query).length > 0;
-
-  const list = useMemo(() => filterCommands(query).slice(0, 12), [query]);
+    list.length > 0;
 
   useEffect(() => {
     setActive(0);
-  }, [query]);
+  }, [query, core]);
 
   useEffect(() => {
     const d = dictation.value;
@@ -106,6 +111,7 @@ export function Composer({
       {menuOpen && (
         <SlashMenu
           query={query}
+          core={core}
           active={active}
           onHover={setActive}
           onPick={(cmd) => {
@@ -157,7 +163,7 @@ export function Composer({
         {text.startsWith("/") && !menuOpen && query.length > 0 && (
           <span class="muted">{findCommand(parseSlashCommand(text)?.name ?? "") ? "" : "未知命令"}</span>
         )}
-        <span class="muted">{allCommands().length} 个命令</span>
+        <span class="muted">{availableCommands(core).length} 个命令</span>
       </div>
     </div>
   );

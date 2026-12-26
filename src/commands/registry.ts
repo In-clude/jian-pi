@@ -159,14 +159,21 @@ export function allCommands(): CommandSpec[] {
   return [...appCommands, ...phase1Commands];
 }
 
+export function availableCommands(core: CoreName): CommandSpec[] {
+  const commands = allCommands();
+  if (core !== "gaiacpp") return commands;
+  return commands.filter((c) => commandSupportedByCore(c.name, core));
+}
+
 export function findCommand(name: string): CommandSpec | undefined {
   return allCommands().find((c) => c.name === name.toLowerCase());
 }
 
-export function filterCommands(query: string): CommandSpec[] {
+export function filterCommands(query: string, core: CoreName = "pi"): CommandSpec[] {
   const q = query.trim().toLowerCase();
-  if (!q) return allCommands();
-  return allCommands()
+  const commands = availableCommands(core);
+  if (!q) return commands;
+  return commands
     .map((c) => {
       const name = c.name.toLowerCase();
       let score = 0;
