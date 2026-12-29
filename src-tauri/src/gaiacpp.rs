@@ -1142,14 +1142,48 @@ impl GaiaCppRuntime {
         };
         let generation = self.inner.lock().await.generation;
         self.emit_state(&RuntimeState::Busy, "运行中");
-        let request = json!({
+        // gaiacpp 的 daemon sidecar 不读取启动参数 `--cwd`，会话工作目录默认落到用户主目录；
+        // 每轮显式传 working_directory，工具写入才会落在 gaiacpp.workspace 而不是主目录。
+        let (workspace, scratch) = {
+            let cfg = self.cfg.read().await;
+            let absolute = |path: PathBuf| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&path))
+                        .unwrap_or(path)
+                }
+            };
+            (
+                absolute(cfg.resolve_gaiacpp_workspace(&self.root)),
+                absolute(self.root.join("gaiacpp").join("tmp")),
+            )
+        };
+        let mut request = json!({
             "query": text,
             "run_id": run_id,
             "session_id": session_id,
-            "context": context,
+            "working_directory": workspace.display().to_string(),
+            // sidecar 同样不读取 `--allow-dir`；workspace 与专用临时目录按会话的允许路径下发，
+            // 这样工具只在这些目录内工作，审批卡也才会提供“本会话始终允许”。
+            "allowed_paths": [
+                workspace.display().to_string(),
+                scratch.display().to_string(),
+            ],
             "reasoning": true,
             "reasoning_effort": self.cfg.read().await.gaiacpp.effort,
         });
+        // gaiacpp 只在收到完整轮次（turns + turns_complete）时启用整段会话摘要压缩；
+        // 每轮仍只回传前端持久化的 user/assistant 正文，工具调用、结果与思考不重放。
+        match text_turns_from_context(context) {
+            Some(turns) => {
+                request["context"] = json!([]);
+                request["turns"] = json!(turns);
+                request["turns_complete"] = json!(true);
+            }
+            None => request["context"] = json!(context),
+        }
         let response = match sidecar
             .client
             .post(format!("{}/v1/gaia/query", sidecar.base_url))
@@ -1405,6 +1439,37 @@ fn classify_query(text: &str) -> QueryKind {
         }
     }
     QueryKind::Chat
+}
+
+/// 把前端持久化的 user/assistant 纯文本历史切成 gaiacpp 的完整轮次：每个 user 消息开始一轮，
+/// 其后连续的 assistant 回复归入同一轮。遇到非文本条目或空历史时返回 None，退回旧的 `context` 载荷。
+fn text_turns_from_context(context: &[Value]) -> Option<Vec<Vec<Value>>> {
+    if context.is_empty() {
+        return None;
+    }
+    let mut turns: Vec<Vec<Value>> = Vec::new();
+    for message in context {
+        let role = message.get("role").and_then(Value::as_str)?;
+        let content = message.get("content").and_then(Value::as_str)?;
+        if role != "user" && role != "assistant" {
+            return None;
+        }
+        if content.trim().is_empty() {
+            continue;
+        }
+        if role == "user" || turns.is_empty() {
+            turns.push(Vec::new());
+        }
+        turns
+            .last_mut()
+            .expect("a turn exists after the first message or a user message")
+            .push(json!({ "role": role, "content": content }));
+    }
+    if turns.is_empty() {
+        None
+    } else {
+        Some(turns)
+    }
 }
 
 fn normalize_base_url(raw: &str) -> Result<String, String> {
@@ -3091,6 +3156,807 @@ if (scenario === "no_ready") {
             answer.to_uppercase().contains("OK"),
             "unexpected real gaiacpp answer: {answer:?}"
         );
+        rt.stop().await.expect("stop real gaiacpp");
+    }
+
+    // ------------------------------------------------------------------
+    // 真实多轮长程验收（默认不跑）：JIANPI_GAIACPP_REAL_ACCEPTANCE=1。
+    // 真实凭据来自 Windows 凭据管理器（provider/deepseek 或 provider/opencode）；
+    // 可用 JIANPI_GAIACPP_SMOKE_PROVIDER / JIANPI_GAIACPP_SMOKE_MODEL 指定 provider 与模型。
+    // ------------------------------------------------------------------
+
+    const ACCEPTANCE_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AcceptanceApproval {
+        Allow,
+        Deny,
+        Always,
+        Auto,
+        Timeout,
+    }
+
+    #[derive(Default)]
+    struct AcceptanceTurn {
+        answer: String,
+        statuses: Vec<Value>,
+        history_cuts: Vec<Value>,
+        approvals: Vec<Value>,
+        resolved: Vec<Value>,
+        tools: Vec<Value>,
+        error: Option<Value>,
+        elapsed_ms: u128,
+    }
+
+    fn acceptance_enabled() -> bool {
+        std::env::var("JIANPI_GAIACPP_REAL_ACCEPTANCE").as_deref() == Ok("1")
+    }
+
+    fn acceptance_root(tag: &str) -> PathBuf {
+        let base = std::env::var("JIANPI_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target")
+                    .join("gaiacpp-real-acceptance")
+            });
+        let root = base.join(tag);
+        fs::create_dir_all(&root).expect("create acceptance root");
+        root
+    }
+
+    fn acceptance_config(root: &Path) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.core = "gaiacpp".into();
+        if let Ok(provider) = std::env::var("JIANPI_GAIACPP_SMOKE_PROVIDER") {
+            if !provider.trim().is_empty() {
+                cfg.gaiacpp.provider = provider.trim().to_string();
+            }
+        }
+        if let Ok(bin) = std::env::var("JIANPI_GAIACPP_BIN") {
+            if !bin.trim().is_empty() {
+                cfg.gaiacpp.binary = bin.trim().to_string();
+            }
+        }
+        if let Ok(url) = std::env::var("JIANPI_GAIACPP_SMOKE_BASE_URL") {
+            if !url.trim().is_empty() {
+                cfg.gaiacpp.base_url = url.trim().to_string();
+            }
+        }
+        if let Ok(model) = std::env::var("JIANPI_GAIACPP_SMOKE_MODEL") {
+            if !model.trim().is_empty() {
+                cfg.gaiacpp.model = model.trim().to_string();
+            }
+        }
+        if let Ok(effort) = std::env::var("JIANPI_GAIACPP_ACCEPTANCE_EFFORT") {
+            if !effort.trim().is_empty() {
+                cfg.gaiacpp.effort = effort.trim().to_string();
+            }
+        }
+        cfg.gaiacpp.workspace = root.join("workspace").display().to_string();
+        cfg
+    }
+
+    async fn drive_real_turn(
+        rt: &Arc<GaiaCppRuntime>,
+        rx: &mut UnboundedReceiver<(String, Value)>,
+        text: &str,
+        context: &[Value],
+        action: AcceptanceApproval,
+        timeout: Duration,
+    ) -> AcceptanceTurn {
+        let started = Instant::now();
+        rt.submit_with_context(text, None, context)
+            .await
+            .expect("submit real gaiacpp query");
+        let mut out = AcceptanceTurn::default();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "real gaiacpp turn timed out after {} ms; statuses={:?} approvals={:?}",
+                timeout.as_millis(),
+                out.statuses,
+                out.approvals
+            );
+            let (channel, value) = tokio::time::timeout(left, rx.recv())
+                .await
+                .expect("waiting for gaiacpp event timed out")
+                .expect("gaiacpp event channel closed");
+            if channel != GAIACPP_EVENT {
+                continue;
+            }
+            match value.get("type").and_then(Value::as_str).unwrap_or("") {
+                "status" => {
+                    if value.get("history_cut").is_some() {
+                        out.history_cuts.push(value.clone());
+                    }
+                    out.statuses.push(value);
+                }
+                "needs_confirmation" => {
+                    out.approvals.push(value.clone());
+                    if matches!(
+                        action,
+                        AcceptanceApproval::Allow
+                            | AcceptanceApproval::Deny
+                            | AcceptanceApproval::Always
+                    ) {
+                        let confirm_id = value
+                            .get("confirm_id")
+                            .and_then(Value::as_str)
+                            .expect("needs_confirmation without confirm_id");
+                        let decision = match action {
+                            AcceptanceApproval::Allow => "allow",
+                            AcceptanceApproval::Deny => "deny",
+                            AcceptanceApproval::Always => "always",
+                            _ => unreachable!(),
+                        };
+                        rt.decide(confirm_id, decision)
+                            .await
+                            .expect("send real approval decision");
+                    }
+                }
+                "approval_resolved" => out.resolved.push(value),
+                "token" => out
+                    .answer
+                    .push_str(value.get("delta").and_then(Value::as_str).unwrap_or("")),
+                "tool_call" | "tool_result" => out.tools.push(value),
+                "final" => {
+                    let final_answer = value.get("answer").and_then(Value::as_str).unwrap_or("");
+                    if out.answer.trim().is_empty() {
+                        out.answer = final_answer.to_string();
+                    }
+                    break;
+                }
+                "error" => {
+                    out.error = Some(value);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.elapsed_ms = started.elapsed().as_millis();
+        out
+    }
+
+    fn acceptance_notes(index: usize) -> String {
+        let mut notes = String::new();
+        for line in 0..90 {
+            notes.push_str(&format!(
+                "第 {index}-{line:02} 条值班资料：区域 A{index}，机柜 R{line:02}，温度 {}.{}°C，电压 {}.{}V，链路正常，值班员 王{}，备注：巡检无异常，交接班继续观察。\n",
+                line % 10,
+                20 + line % 5,
+                200 + (line % 5) * 10,
+                line % 10,
+                "五六七八九".chars().nth((index + line) % 5).unwrap_or('五'),
+            ));
+        }
+        notes
+    }
+
+    fn acceptance_resolved(turn: &AcceptanceTurn, decision: &str, reason: &str) -> bool {
+        turn.resolved.iter().any(|e| {
+            e.get("decision").and_then(Value::as_str) == Some(decision)
+                && e.get("reason").and_then(Value::as_str) == Some(reason)
+        })
+    }
+
+    #[test]
+    fn context_is_grouped_into_complete_turns_for_gaiacpp() {
+        let context = vec![
+            json!({"role": "user", "content": "u1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "u2"}),
+            json!({"role": "assistant", "content": "a2"}),
+        ];
+        let turns = text_turns_from_context(&context).expect("turns");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].len(), 2);
+        assert_eq!(turns[0][0]["role"], "user");
+        assert_eq!(turns[0][1]["content"], "a1");
+        assert_eq!(turns[1][0]["content"], "u2");
+        assert_eq!(turns[1][1]["content"], "a2");
+        assert!(text_turns_from_context(&[]).is_none());
+        assert!(text_turns_from_context(&[json!({"role": "system", "content": "s"})]).is_none());
+    }
+
+    /// 真实多轮长程：前端每轮回传全文上下文，gaiacpp 在小窗口下触发整段会话摘要压缩，
+    /// 压缩后仍能回答第一轮给出的编号。
+    #[tokio::test]
+    async fn real_gaiacpp_acceptance_long_context_is_env_gated() {
+        if !acceptance_enabled() {
+            return;
+        }
+        let root = acceptance_root("long-context");
+        let mut cfg = acceptance_config(&root);
+        // 小窗口让摘要压缩在几轮内发生；低于约 38K 时系统提示会占满预算、退回丢弃最旧轮次。
+        cfg.gaiacpp.ctx_size = 40960;
+        cfg.gaiacpp.approval_mode = "manual".into();
+        let cfg = Arc::new(RwLock::new(cfg));
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(root.clone(), cfg, Limits::default(), None);
+        rt.start().await.expect("real gaiacpp should start for long-context");
+        wait_state(&mut rx, Duration::from_secs(15), "ready").await;
+
+        let code = "K7-ALPHA-3219";
+        let mut context: Vec<Value> = Vec::new();
+        let mut summary_cut: Option<Value> = None;
+        let mut turns_used = 0usize;
+        for index in 1..=10 {
+            let text = if index == 1 {
+                format!(
+                    "请记住我的储物柜编号是 {code}。下面是一批值班资料，只需回复“已记录”。\n\n{}",
+                    acceptance_notes(index)
+                )
+            } else {
+                format!(
+                    "继续记录第 {index} 批值班资料，只需回复“已记录”。\n\n{}",
+                    acceptance_notes(index)
+                )
+            };
+            let turn = drive_real_turn(
+                &rt,
+                &mut rx,
+                &text,
+                &context,
+                AcceptanceApproval::Deny,
+                ACCEPTANCE_TURN_TIMEOUT,
+            )
+            .await;
+            assert!(
+                turn.error.is_none(),
+                "long-context turn {index} failed: {:?}",
+                turn.error
+            );
+            assert!(
+                !turn.answer.trim().is_empty(),
+                "long-context turn {index} had an empty answer"
+            );
+            context.push(json!({"role": "user", "content": text}));
+            context.push(json!({"role": "assistant", "content": turn.answer}));
+            turns_used = index;
+            println!(
+                "[acceptance] long-context turn {index}: {} ms, history_cuts={:?}",
+                turn.elapsed_ms, turn.history_cuts
+            );
+            summary_cut = turn
+                .history_cuts
+                .iter()
+                .find(|cut| {
+                    cut.get("message")
+                        .and_then(Value::as_str)
+                        .map(|m| m.starts_with("Summarized "))
+                        .unwrap_or(false)
+                })
+                .cloned();
+            if summary_cut.is_some() {
+                assert!(
+                    turn.statuses.iter().any(|s| {
+                        s.get("phase").and_then(Value::as_str) == Some("summarizing")
+                            && s.get("message")
+                                .and_then(Value::as_str)
+                                .map(|m| m.starts_with("Summarizing "))
+                                .unwrap_or(false)
+                    }),
+                    "summary completion event without the summarizing progress event: {:?}",
+                    turn.statuses
+                );
+                break;
+            }
+        }
+        let cut = summary_cut.unwrap_or_else(|| {
+            panic!("gaiacpp did not summarize history within {turns_used} real turns")
+        });
+        let folded = cut["history_cut"]["turns"].as_u64().unwrap_or(0);
+        assert!(folded >= 1, "summary event folded no turns: {cut:?}");
+        println!(
+            "[acceptance] summarized {folded} turns after {turns_used} turns; tokens={}",
+            cut["history_cut"]["tokens"]
+        );
+
+        let recall = drive_real_turn(
+            &rt,
+            &mut rx,
+            "我的储物柜编号是多少？只回复编号。",
+            &context,
+            AcceptanceApproval::Deny,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(recall.error.is_none(), "recall turn failed: {:?}", recall.error);
+        assert!(
+            recall.answer.to_uppercase().contains(code),
+            "history summary lost the first-turn code: {:?}",
+            recall.answer
+        );
+        println!(
+            "[acceptance] recall after summary: {:?} ({} ms)",
+            recall.answer.trim(),
+            recall.elapsed_ms
+        );
+        rt.stop().await.expect("stop real gaiacpp");
+    }
+
+    #[derive(Default, Debug, Clone, Copy)]
+    struct InjectorCounters {
+        chat_requests: usize,
+        injected_429: usize,
+        forwarded: usize,
+    }
+
+    /// 本地注入代理：前 `inject_count` 次 chat/completions 返回 429 + Retry-After: 0，
+    /// 其余请求原样流式转发给真实 provider，用来验证 gaiacpp 的真实限流重试链路。
+    struct RateLimitInjector {
+        base_url: String,
+        counters: Arc<std::sync::Mutex<InjectorCounters>>,
+        shutdown: Option<oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RateLimitInjector {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            self.task.abort();
+        }
+    }
+
+    impl RateLimitInjector {
+        async fn start(upstream_base: &str, inject_count: usize) -> Self {
+            let std_listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind rate-limit injector");
+            std_listener
+                .set_nonblocking(true)
+                .expect("configure rate-limit injector");
+            let addr = std_listener.local_addr().expect("rate-limit injector addr");
+            let listener =
+                TcpListener::from_std(std_listener).expect("start rate-limit injector");
+            let upstream = upstream_base.trim_end_matches('/').to_string();
+            let counters = Arc::new(std::sync::Mutex::new(InjectorCounters::default()));
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .build()
+                .expect("create injector client");
+            let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+            let shared = Arc::clone(&counters);
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, _)) => {
+                                    let client = client.clone();
+                                    let upstream = upstream.clone();
+                                    let counters = Arc::clone(&shared);
+                                    tokio::spawn(async move {
+                                        if let Err(e) = handle_injector_connection(
+                                            stream, client, &upstream, counters, inject_count,
+                                        )
+                                        .await
+                                        {
+                                            eprintln!("[acceptance] rate-limit injector: {e}");
+                                        }
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                counters,
+                shutdown: Some(shutdown_tx),
+                task,
+            }
+        }
+
+        fn counters(&self) -> InjectorCounters {
+            *self.counters.lock().expect("injector counters")
+        }
+    }
+
+    async fn handle_injector_connection(
+        mut stream: TcpStream,
+        client: reqwest::Client,
+        upstream: &str,
+        counters: Arc<std::sync::Mutex<InjectorCounters>>,
+        inject_count: usize,
+    ) -> Result<(), String> {
+        let (method, target, headers, body) = read_http_request(&mut stream).await?;
+        let is_chat = target
+            .split('?')
+            .next()
+            .unwrap_or(&target)
+            .ends_with("/chat/completions");
+        let inject = if is_chat {
+            let mut state = counters.lock().expect("injector counters");
+            state.chat_requests += 1;
+            if state.chat_requests <= inject_count {
+                state.injected_429 += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if inject {
+            let payload = json!({
+                "error": {
+                    "message": "rate limit injected by JianPi acceptance test",
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded"
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            return stream.flush().await.map_err(|e| e.to_string());
+        }
+        let suffix = target.strip_prefix("/v1").unwrap_or(&target);
+        let url = format!("{upstream}{suffix}");
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| format!("invalid injector method: {e}"))?;
+        let mut builder = client.request(method, &url);
+        for (name, value) in &headers {
+            let lower = name.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "upgrade"
+                    | "accept-encoding"
+                    | "expect"
+            ) {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let mut response = builder
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("injector upstream request failed: {e}"))?;
+        {
+            let mut state = counters.lock().expect("injector counters");
+            state.forwarded += 1;
+        }
+        let status = response.status();
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("OK")
+        );
+        for (name, value) in response.headers() {
+            let lower = name.as_str().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "upgrade"
+            ) {
+                continue;
+            }
+            if let Ok(value) = value.to_str() {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
+        head.push_str("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.flush().await.map_err(|e| e.to_string())?;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    stream
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    stream
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    stream
+                        .write_all(b"\r\n")
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    stream.flush().await.map_err(|e| e.to_string())?;
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("injector reading upstream failed: {e}")),
+            }
+        }
+        stream
+            .write_all(b"0\r\n\r\n")
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.flush().await.map_err(|e| e.to_string())
+    }
+
+    /// 真实限流重试：真实 provider 前面挂一个只注入 429 的本地回环代理，
+    /// 前两次 chat/completions 返回 429 + Retry-After: 0，gaiacpp 重试后拿到真实回答。
+    #[tokio::test]
+    async fn real_gaiacpp_acceptance_rate_limit_retry_is_env_gated() {
+        if !acceptance_enabled() {
+            return;
+        }
+        let root = acceptance_root("rate-limit");
+        let mut cfg = acceptance_config(&root);
+        let real_base = normalize_base_url(&cfg.gaiacpp.effective_base_url())
+            .expect("real provider base url");
+        let injector = RateLimitInjector::start(&real_base, 2).await;
+        cfg.gaiacpp.base_url = injector.base_url.clone();
+        cfg.gaiacpp.approval_mode = "auto".into();
+        let cfg = Arc::new(RwLock::new(cfg));
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(root.clone(), cfg, Limits::default(), None);
+        rt.start().await.expect("real gaiacpp should start for rate-limit");
+        wait_state(&mut rx, Duration::from_secs(15), "ready").await;
+
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            "只回复：RETRY_OK",
+            &[],
+            AcceptanceApproval::Auto,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        let counters = injector.counters();
+        println!(
+            "[acceptance] rate-limit: {} ms, counters={counters:?}, statuses={:?}",
+            turn.elapsed_ms,
+            turn.statuses
+                .iter()
+                .filter_map(|s| s.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+        );
+        assert!(turn.error.is_none(), "rate-limit turn failed: {:?}", turn.error);
+        assert!(
+            turn.answer.to_uppercase().contains("RETRY_OK"),
+            "unexpected answer after 429 retries: {:?}",
+            turn.answer
+        );
+        assert_eq!(counters.injected_429, 2, "expected two injected 429s: {counters:?}");
+        assert!(
+            counters.forwarded >= 1,
+            "no request reached the real provider: {counters:?}"
+        );
+        let retry_statuses: Vec<&str> = turn
+            .statuses
+            .iter()
+            .filter_map(|s| s.get("message").and_then(Value::as_str))
+            .filter(|m| m.to_lowercase().contains("retry"))
+            .collect();
+        assert!(
+            retry_statuses.len() >= 2,
+            "expected gaiacpp retry warnings for both 429s: {retry_statuses:?}"
+        );
+        rt.stop().await.expect("stop real gaiacpp");
+    }
+
+    /// 真实审批全链路：真实模型调用 file_write，宿主手动审批 allow / deny / always /
+    /// 超时与显式 auto 模式，并验证文件副作用与 approval_resolved 事件。
+    #[tokio::test]
+    async fn real_gaiacpp_acceptance_approval_chain_is_env_gated() {
+        if !acceptance_enabled() {
+            return;
+        }
+        let root = acceptance_root("approvals");
+        let mut cfg = acceptance_config(&root);
+        cfg.gaiacpp.approval_mode = "manual".into();
+        let workspace = PathBuf::from(&cfg.gaiacpp.workspace);
+        if workspace.exists() {
+            fs::remove_dir_all(&workspace).expect("clean approval workspace");
+        }
+        let cfg = Arc::new(RwLock::new(cfg));
+        let limits = Limits {
+            approval_timeout: Duration::from_secs(5),
+            ..Limits::default()
+        };
+        let (rt, mut rx) = GaiaCppRuntime::new_for_test(root.clone(), cfg.clone(), limits, None);
+        rt.start().await.expect("real gaiacpp should start for approvals");
+        wait_state(&mut rx, Duration::from_secs(15), "ready").await;
+
+        let write_prompt = |name: &str, content: &str| {
+            format!(
+                "请使用 file_write 工具在当前工作目录创建文件 {name}，内容严格为 {content}（不要使用 bash）。写完后只回复：WRITTEN。"
+            )
+        };
+
+        // 1) 允许一次：文件落盘，事件 reason=user。
+        let allow_file = workspace.join("allow-once.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("allow-once.txt", "ALLOW_ONCE_OK"),
+            &[],
+            AcceptanceApproval::Allow,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(turn.error.is_none(), "allow turn failed: {:?}", turn.error);
+        assert!(
+            turn.approvals
+                .iter()
+                .any(|e| e.get("action").and_then(Value::as_str) == Some("file_write")),
+            "expected a real file_write approval card: {:?}",
+            turn.approvals
+        );
+        assert!(
+            turn.tools.iter().any(|e| {
+                e.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && e.get("tool").and_then(Value::as_str) == Some("file_write")
+            }),
+            "allowed file_write produced no tool_result: {:?}",
+            turn.tools
+        );
+        assert!(
+            acceptance_resolved(&turn, "allow", "user"),
+            "missing approval_resolved allow/user: {:?}",
+            turn.resolved
+        );
+        assert_eq!(
+            fs::read_to_string(&allow_file).unwrap_or_default().trim(),
+            "ALLOW_ONCE_OK",
+            "file_write was allowed but the file content is wrong: {}",
+            allow_file.display()
+        );
+        println!("[acceptance] approval allow: {} ms", turn.elapsed_ms);
+
+        // 2) 拒绝：文件不出现，事件 reason=user。
+        let deny_file = workspace.join("deny-once.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("deny-once.txt", "DENY_ONCE_SHOULD_NOT_EXIST"),
+            &[],
+            AcceptanceApproval::Deny,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(turn.error.is_none(), "deny turn failed: {:?}", turn.error);
+        assert!(!turn.approvals.is_empty(), "deny turn never asked for approval");
+        assert!(
+            acceptance_resolved(&turn, "deny", "user"),
+            "missing approval_resolved deny/user: {:?}",
+            turn.resolved
+        );
+        assert!(
+            !deny_file.exists(),
+            "denied file_write still created {}",
+            deny_file.display()
+        );
+        println!("[acceptance] approval deny: {} ms", turn.elapsed_ms);
+
+        // 3) 宿主超时：5 秒后自动回执 timeout，文件不出现。
+        let timeout_file = workspace.join("timeout-once.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("timeout-once.txt", "TIMEOUT_SHOULD_NOT_EXIST"),
+            &[],
+            AcceptanceApproval::Timeout,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(turn.error.is_none(), "timeout turn failed: {:?}", turn.error);
+        assert!(
+            acceptance_resolved(&turn, "timeout", "timeout"),
+            "missing approval_resolved timeout/timeout: {:?}",
+            turn.resolved
+        );
+        assert!(
+            !timeout_file.exists(),
+            "timed-out file_write still created {}",
+            timeout_file.display()
+        );
+        assert!(
+            turn.elapsed_ms >= 4000,
+            "approval timeout returned too early: {} ms",
+            turn.elapsed_ms
+        );
+        println!("[acceptance] approval timeout: {} ms", turn.elapsed_ms);
+
+        // 4) 显式 auto 模式：宿主自动回执 allow，reason=auto，文件落盘。
+        cfg.write().await.gaiacpp.approval_mode = "auto".into();
+        let auto_file = workspace.join("auto-once.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("auto-once.txt", "AUTO_ALLOW_OK"),
+            &[],
+            AcceptanceApproval::Auto,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        cfg.write().await.gaiacpp.approval_mode = "manual".into();
+        assert!(turn.error.is_none(), "auto turn failed: {:?}", turn.error);
+        assert!(
+            !turn.approvals.is_empty(),
+            "auto turn never reached needs_confirmation"
+        );
+        assert!(
+            acceptance_resolved(&turn, "allow", "auto"),
+            "missing approval_resolved allow/auto: {:?}",
+            turn.resolved
+        );
+        assert_eq!(
+            fs::read_to_string(&auto_file).unwrap_or_default().trim(),
+            "AUTO_ALLOW_OK"
+        );
+        println!("[acceptance] approval auto: {} ms", turn.elapsed_ms);
+
+        // 5) 本会话始终允许：第一次允许同目录写入，第二次不再出审批卡。
+        let always_one = workspace.join("always-1.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("always-1.txt", "ALWAYS_ONE_OK"),
+            &[],
+            AcceptanceApproval::Always,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(turn.error.is_none(), "always turn failed: {:?}", turn.error);
+        assert!(
+            acceptance_resolved(&turn, "always", "user"),
+            "missing approval_resolved always/user: {:?}",
+            turn.resolved
+        );
+        assert!(
+            turn.approvals
+                .iter()
+                .any(|e| e.get("always_scope").and_then(Value::as_str).is_some()),
+            "non-hidden workspace write should offer an always grant: {:?}",
+            turn.approvals
+        );
+        assert_eq!(
+            fs::read_to_string(&always_one).unwrap_or_default().trim(),
+            "ALWAYS_ONE_OK"
+        );
+        let always_two = workspace.join("always-2.txt");
+        let turn = drive_real_turn(
+            &rt,
+            &mut rx,
+            &write_prompt("always-2.txt", "ALWAYS_TWO_OK"),
+            &[],
+            AcceptanceApproval::Deny,
+            ACCEPTANCE_TURN_TIMEOUT,
+        )
+        .await;
+        assert!(turn.error.is_none(), "always reuse turn failed: {:?}", turn.error);
+        assert!(
+            turn.approvals.is_empty(),
+            "always grant did not cover the second write: approvals={:?} answer={:?} statuses={:?}",
+            turn.approvals, turn.answer, turn.statuses
+        );
+        assert_eq!(
+            fs::read_to_string(&always_two).unwrap_or_default().trim(),
+            "ALWAYS_TWO_OK"
+        );
+        println!("[acceptance] approval always: {} ms", turn.elapsed_ms);
         rt.stop().await.expect("stop real gaiacpp");
     }
 }

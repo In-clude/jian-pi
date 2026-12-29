@@ -1,6 +1,6 @@
 # Phase 1.5：gaiacpp 可选内核适配
 
-状态：**2026-12-29 更新：默认内核 gaiacpp 已切换为 amd/gaia 官方 v0.28.2 release 的单文件二进制（不再内置本地补丁版）；宿主直启 loopback HTTP+SSE sidecar，API contract 2.27。**
+状态：**2026-12-29 更新：默认内核 gaiacpp 已切换为 amd/gaia 官方 v0.28.2 release 的单文件二进制（不再内置本地补丁版）；宿主直启 loopback HTTP+SSE sidecar，API contract 2.27；真实 DeepSeek / OpenCode Go 多轮长程、摘要压缩、429 重试与审批全链路验收已通过（见文末）。**
 
 目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
 `gaiacpp` 作为可选内核并完成验证，保留 Pi RPC 路径作为可选内核。当前按用户要求已将
@@ -181,3 +181,35 @@ stdio 协议在 v0.28.0 的 Windows 二进制上不稳定；审批 / 取消无�
 - 测试验证（2026-12-29）：`npm run typecheck`、`npm test`（46 项）、`cargo check`、`cargo test`（45 项，含解压内置官方 exe、`--version` 校验与清理旧版遗留 DLL）全部通过。
 - 发布验证（2026-12-29）：按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功。`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.03 MiB（33,581,336 字节，SHA-256 `a8d53994888bca8f86d7230e136b1514f9e2fae0ad4503c9121eaa50cde6665d`）；`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.69 MiB（9,108,664 字节，SHA-256 `dccc326200bcf22104340024a5a3d8fca0f2e50009484925935a8d130730d36b`）。四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性；主程序含 `C:\cargo\registry\src`、不含构建账户 `.cargo` 路径，且包含官方 gaiacpp exe 的完整字节。
 - 实机验证：用临时 `JIANPI_HOME` 启动 `release/jian-pi.exe`（预先在托管目录放置旧 DLL 与旧尺寸 exe），成功替换为官方 `gaiacpp.exe`（SHA-256 `16fcc645…db719`）并清理 3 个旧 DLL；子进程以 `--native-tools always --effort high` 启动 sidecar，窗口状态显示“就绪 · gaiacpp 核心已就绪”。
+
+## 2026-12-29 真实多轮长程验收（DeepSeek / OpenCode Go）
+
+环境：Windows x64，官方 `gaiacpp 0.28.2`（API contract 2.27），真实凭据来自 Windows 凭据管理器 `provider/deepseek` 与 `provider/opencode`，未写入命令行、配置、日志或仓库。验收代码在 [`src-tauri/src/gaiacpp.rs`](../src-tauri/src/gaiacpp.rs) 的 `real_gaiacpp_acceptance_*` 三个测试中，默认跳过，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 才执行；数据目录使用非隐藏路径（`src-tauri/target/gaiacpp-accept-*`）。
+
+```powershell
+$env:JIANPI_GAIACPP_REAL_ACCEPTANCE = "1"
+$env:JIANPI_HOME = "src-tauri\target\gaiacpp-accept-deepseek"
+cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --nocapture --test-threads=1
+# OpenCode Go：再加 $env:JIANPI_GAIACPP_SMOKE_PROVIDER = "opencode-go"，换一个 JIANPI_HOME
+```
+
+结果（同一套测试分别对两个 provider 各跑 3 项，全部通过）：
+
+| 场景 | DeepSeek（`deepseek-flash`，默认 `effort=high`） | OpenCode Go（`deepseek-v4.1-flash`） |
+| --- | --- | --- |
+| 多轮长程 + 摘要压缩 | 第 3 轮触发 `Summarized 2 earlier turns …`（`history_cut.turns=2`，`tokens=8393`）；压缩后回答第一轮编号 `K7-ALPHA-3219` 正确 | 第 3 轮触发 `Summarized 2 earlier turns …`（`history_cut.turns=2`，`tokens=8380`）；压缩后回忆编号正确 |
+| 429 限流重试 | 本地回环注入代理在真实 provider 链路前两次 `chat/completions` 返回 429 + `Retry-After: 0`；gaiacpp 打印 `retry 1/3`、`retry 2/3` 后由真实 provider 返回 `RETRY_OK` | 相同，`retry 1/3`、`retry 2/3` 后真实回答 `RETRY_OK` |
+| 真实 `file_write` 审批全链路 | 允许一次（落盘 + `approval_resolved allow/user`）、拒绝（无文件 + `deny/user`）、宿主 5 秒超时（`timeout/timeout`，无文件）、显式 auto（`allow/auto`，落盘）、本会话始终允许（首次 `always/user` 且事件带 `always_scope`，同目录第二次写入不再出审批卡）全部通过 | 相同，全部通过 |
+
+三项测试的验收口径：
+
+- **多轮长程**：`--ctx-size 40960`、每轮约 20 KB 值班资料并回传前端 user/assistant 全文；检查确实出现 `phase=summarizing` 与 `Summarized …` + `history_cut`，再由后续提问验证摘要保留了第一轮的关键编号。
+- **限流重试**：429 是本地回环代理注入的合成响应，但重试逻辑、真实 provider 请求与真实回答都经由官方 gaiacpp 与真实网络完成；不是真实账户被限流的事件。
+- **审批全链路**：真实模型调用 `file_write`，宿主按手动/自动模式回执并校验文件副作用与 `approval_resolved` 事件；超时用 `Limits.approval_timeout = 5s` 缩短（默认仍为 5 分钟）；`always` 仅在非隐藏 workspace 且事件带 `always_scope` 时可用，隐藏目录（点开头路径）由 gaiacpp 安全策略拒绝提供始终允许。
+
+验收过程中发现并修复的两个宿主集成缺口：
+
+1. **工作目录与允许目录**：sidecar 在 daemon 模式下不读取启动参数 `--cwd` / `--allow-dir`（与 `--native-tools` 同类问题），最初 `file_write` 实际写到 `C:\Users\<用户名>`，且审批卡没有 `always_scope`。宿主改为每轮 query 显式发送 `working_directory=<gaiacpp.workspace>` 与 `allowed_paths=[<gaiacpp.workspace>, <root>/gaiacpp/tmp]`；修复后 sidecar 日志的 `folders` 为这两个目录、工具写入落在 workspace，审批卡才带 `always_scope`。
+2. **整段会话摘要压缩**：只发送 `context` 时 sidecar 的 `historyCompaction=false`，不会生成会话摘要（超窗只丢弃最旧轮次，而宿主下一轮重发全文又把它覆盖，等于没有压缩）。宿主改为把前端 user/assistant 文本按“每个 user 开始一轮、后续 assistant 归入该轮”分组为 `turns` 并带 `turns_complete: true`，同时仍发送空 `context` 数组（sidecar 要求该字段存在）；摘要状态与始终允许授权只保存在 sidecar 进程内会话，不跨重启。
+
+回归与限制：`npm run typecheck`、`npm test`（46 项）、`cargo check`、`cargo test`（49 项，其中 3 个真实验收默认跳过）通过；按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `npm run tauri build -- --no-bundle` 成功生成 `src-tauri/target/release/jian-pi.exe`（33,580,544 字节，SHA-256 `18b950d8d0c2ddf4caee66253c722cd5f7c308aaf7e24cdd152124c50dcf4b10`，已设 Medium 完整性）。用该 release 程序以全新 `%LOCALAPPDATA%\JianPi` 实际启动：窗口显示“就绪 / gaiacpp 核心已就绪 / 审批：手动”，发送“只回复：UI_OK”后界面显示真实回复 `UI_OK`（临时数据目录随后清理）。未覆盖：真实账户限流（只用合成 429）、桌面 UI 审批卡片的点击级端到端复跑（审批事件/卡片映射由前端单测覆盖）、跨应用重启后的摘要/授权恢复。

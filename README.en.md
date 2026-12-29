@@ -8,7 +8,7 @@ JianPi is a Windows desktop AI agent with two selectable cores, **gaiacpp** (def
 
 The repository's code is licensed under the [MIT License](LICENSE). Bundled third-party components such as `gaiacpp.exe` retain their own licenses; see [`src-tauri/resources/gaiacpp-LICENSE.md`](src-tauri/resources/gaiacpp-LICENSE.md) and the other license files in that directory.
 
-**Current status:** Phase 0 / Phase 1, the Phase 1.5 gaiacpp integration, and Phase 2 voice are complete. **gaiacpp is the default core** (bundled v0.28.2), and Pi remains available as an optional core. See [Roadmap](#roadmap).
+**Current status:** Phase 0 / Phase 1, the Phase 1.5 gaiacpp integration (including real-network acceptance on DeepSeek and OpenCode Go), and Phase 2 voice are complete. **gaiacpp is the default core** (bundled v0.28.2), and Pi remains available as an optional core. See [Roadmap](#roadmap).
 
 ![JianPi overview: single chat window, slash-command menu, masked API key prompt, and tray warning](docs/screenshots/overview.png)
 
@@ -16,6 +16,7 @@ The repository's code is licensed under the [MIT License](LICENSE). Bundled thir
 
 - **Single conversation window.** A frameless Tauri 2 window with a Preact UI, an orb indicator, collapsible reasoning, tool cards, Markdown rendering (GFM tables, code blocks, and lists; links open in the system browser), and a keyboard-driven slash-command menu.
 - **gaiacpp by default.** A bundled Windows x64 build with streaming text and reasoning, tool cards, manual tool approvals with an explicit auto mode, `/steer` and `/follow`, model switching, and recovery of the displayed conversation after an app restart.
+- **Verified against real providers.** Opt-in acceptance tests on DeepSeek and OpenCode Go cover multi-turn chat with gaiacpp's whole-chat summary compaction, injected-429 retries through the real provider chain, and the full `file_write` approval chain (allow, deny, host timeout, explicit auto, and always-for-this-session). See [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md).
 - **Pi remains optional.** A Pi RPC subprocess with persistent sessions, model and thinking controls, context compaction, abort/steer/follow, and Pi extension and CLI commands.
 - **DeepSeek voice on both cores.** Microphone capture with silence detection, online ASR into the composer, online TTS with two voices, automatic reply read-aloud, and a TTS-to-ASR probe. There is no local or system TTS fallback.
 - **A working `web_search` for gaiacpp.** A host-side loopback bridge adds proxy support, relevance filtering, and fallback engines around gaiacpp's DuckDuckGo-only search path.
@@ -271,6 +272,18 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 `JIANPI_GAIACPP_SMOKE_BASE_URL` and `JIANPI_GAIACPP_SMOKE_MODEL` can point the smoke test at a local OpenAI-compatible mock. Do not send real keys to an untrusted mock service.
 
+### Opt-in real-network acceptance tests
+
+The multi-turn acceptance suite is not part of the default test run. It needs a saved `provider/deepseek` or `provider/opencode` credential and real network access:
+
+```powershell
+$env:JIANPI_GAIACPP_REAL_ACCEPTANCE = "1"
+$env:JIANPI_HOME = "src-tauri\target\gaiacpp-accept"
+cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --nocapture --test-threads=1
+```
+
+Set `JIANPI_GAIACPP_SMOKE_PROVIDER=opencode-go` to run against OpenCode Go, `JIANPI_GAIACPP_SMOKE_MODEL` to override the model, and `JIANPI_GAIACPP_ACCEPTANCE_EFFORT` to override the reasoning effort. Keep the data directory on a non-hidden path (as above): gaiacpp does not offer "always allow" for workspaces inside dot-prefixed hidden directories, which makes the always-approval case fail.
+
 ### Code signing
 
 `npm run release` builds with Tauri, then signs the standalone executable that Tauri restored after bundling and copies the signed executable and installer to `release/`. During bundling, `bundle.windows.signCommand` calls `scripts/sign-windows.ps1` to add SHA-256 Authenticode signatures to the bundled executable, the NSIS installer, the uninstaller, and bundling plugins. Signing uses Windows SDK `signtool.exe`, located automatically or overridden with `JIANPI_SIGNTOOL_PATH`.
@@ -301,7 +314,7 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 ## Roadmap
 
 - **Phase 0 / Phase 1 (complete):** Tauri shell, Pi RPC, single window, slash commands, tray, single instance, autostart, keys, config, and release pipeline.
-- **Phase 1.5 (integration complete; follow-up validation remains):** gaiacpp is the default core. Real long-running, multi-turn acceptance with real DeepSeek/OpenCode networking, context compaction, rate-limit retries, and full approval flows is still to be re-run. Detailed plans and acceptance notes are in [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md).
+- **Phase 1.5 (complete):** gaiacpp is the default core. Real-network acceptance on DeepSeek and OpenCode Go passed on 2026-12-29 for multi-turn chat with whole-chat summary compaction, 429 retry through the real provider chain, and the full approval chain (opt-in tests). Detailed plans and acceptance notes are in [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md).
 - **Phase 2 (complete):** DeepSeek online ASR/TTS, four orb states (`idle`, `listening`, `thinking`, `speaking`), `/voice`, voices, auto-speak, and probe. No local or system TTS fallback.
 - **Phase 3 (not implemented):** independent Edge automation (CDP, dedicated profile, page snapshots, screenshots, human takeover) and computer control (screen capture, mouse and keyboard input, window and app control). `/browser` is a placeholder.
 - **Phase 4 (not implemented):** self-improvement (guardian, memory, proposals, diffs, apply, rollback). `/self` is a placeholder.
@@ -311,7 +324,7 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 ## Known limitations
 
 - The Pi core requires a separately installed Pi CLI and a configured model key. Pi's automatic runtime download is not implemented. If Pi reports `No API key found`, set a key with `/key deepseek` (or another provider).
-- gaiacpp integration targets v0.28.2 (local patch, API contract 2.27). The host starts its own sidecar on a random loopback port and does not depend on an external GAIA daemon. Only persisted user/assistant text is used as context; tool calls and results are not replayed, and internal sidecar session state does not survive an application restart. Real multi-turn long-run validation is incomplete.
+- gaiacpp integration targets the official v0.28.2 release (API contract 2.27). The host starts its own sidecar on a random loopback port and does not depend on an external GAIA daemon. Only persisted user/assistant text is sent, grouped as complete turns (`turns` + `turns_complete`) so gaiacpp can summarize older turns; tool calls and results are not replayed. Sidecar session state (including summaries and always-allow grants) does not survive an application restart. Real long-run, summary compaction, 429 retry (injected by a local loopback proxy in front of the real provider), and approval-chain acceptance passed on real DeepSeek and OpenCode Go as opt-in tests; click-level desktop UI acceptance is not automated. Summary compaction depends on `--ctx-size` and degrades to dropping the oldest turns when the window is too small.
 - Voice works only through DeepSeek's online API. If online TTS fails, there is no local or system TTS fallback. Recording is limited to 120 seconds and 8 MiB, and TTS to 10,000 characters per request.
 - gaiacpp's `web_search` depends on web HTML from Bing/DuckDuckGo/360 rather than official search APIs. Page-structure changes can produce empty results or HTTP 502. Only HTTP(S) proxies are supported, SOCKS is not, and a proxy URL cannot contain credentials or a path. `/proxy` applies only to the gaiacpp search bridge.
 - `/browser`, `/self`, and `/agent` are placeholders; the features planned for Phases 3–5 are not implemented.

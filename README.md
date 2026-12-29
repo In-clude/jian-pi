@@ -16,18 +16,18 @@
 - 圆球状态组件、思考折叠组件、工具卡片
 - 助手回复 Markdown 渲染（GFM 表格/代码块/列表，链接用系统浏览器打开）
 - Pi RPC 子进程接入：`pi --mode rpc`、会话持久化、模型/思考/会话/压缩/中止/插话
-- gaiacpp 默认内核：内置 amd/gaia 官方 v0.28.2 release 的 gaiacpp Windows x64 单文件二进制（静态链接，无随附 DLL），并在首次启动解压到数据目录；宿主直接以 `--host 127.0.0.1 --port <随机端口>` 启动带随机 bearer token 的 HTTP+SSE sidecar（仅 loopback，token 不写配置/日志）；provider key 通过 `GAIA_API_KEY` 环境变量注入（sidecar 模式不可使用 stdio 专用的 `--api-key-env`），通过 sidecar 查询接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地模型代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、以用户/助手文本上下文实现跨应用重启恢复、逐轮思考等级与思考流、`/steer` / `/follow` 插话
+- gaiacpp 默认内核：内置 amd/gaia 官方 v0.28.2 release 的 gaiacpp Windows x64 单文件二进制（静态链接，无随附 DLL），并在首次启动解压到数据目录；宿主直接以 `--host 127.0.0.1 --port <随机端口>` 启动带随机 bearer token 的 HTTP+SSE sidecar（仅 loopback，token 不写配置/日志）；provider key 通过 `GAIA_API_KEY` 环境变量注入（sidecar 模式不可使用 stdio 专用的 `--api-key-env`），通过 sidecar 查询接入 DeepSeek 与 OpenCode Go（`/provider opencode-go`，宿主本地模型代理注入 OpenCode 必需的 `x-opencode-session` 头）；流式正文、工具卡片、真实审批卡片（允许一次 / 拒绝 / 本次会话始终允许，5 分钟超时自动拒绝）、`/approval manual|auto` 手动/自动审批模式切换、专用临时目录（`<数据目录>/gaiacpp/tmp`，bash/脚本可写）、中止、模型切换、`/new`、以用户/助手文本上下文实现跨应用重启恢复（每轮以 `turns` + `turns_complete` 提交完整轮次以启用 gaiacpp 整段会话摘要压缩，并下发 `working_directory` / `allowed_paths`，确保工具只工作在配置的 workspace 与专用临时目录）、逐轮思考等级与思考流、`/steer` / `/follow` 插话
 - gaiacpp `web_search`：宿主在 `127.66.66.66` 上启动本地搜索桥，再通过 `GAIA_WEB_SEARCH_URL` / `GAIA_WEB_ALLOWED_HOSTS` 接入（gaiacpp 在连接失败时不会回退到 Tavily/Brave/SearXNG）。检测到 HTTP(S) 代理时，经代理优先转发 DuckDuckGo HTML（1.5 秒/次节流；被 DuckDuckGo 人机验证拦过之后冷却 60 秒起、逐次翻倍，冷却期间不再请求它）；DuckDuckGo 不可用或没配代理时，中文查询先查 360 搜索、英文查询先查 Bing，再互相兜底，并把结果生成 gaiacpp 认识的 DuckDuckGo HTML。返回前会核对结果标题/摘要/URL 是否命中查询词：与查询无关的结果（例如搜天气却返回 Twitch、搜“北京 天气 今天”只返回泛化的北京百科）会被丢弃，所有上游都没有相关结果时返回搜索失败而不是 `status: success` 的垃圾结果；`/proxy` 可查看/设置代理（立即生效）
 - 斜杠命令系统：`/` 菜单只显示当前内核支持的命令（gaiacpp 下隐藏不支持的 Pi/占位命令）、模糊过滤、键盘选择、`/help`
 - Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒；检测到说话后静音约 1.5 秒自动停止，8 秒未检测到语音也会停止，点击按键可提前结束）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
 - 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
-- 测试：46 个前端单元测试通过；45 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试）；`cargo check` / `cargo build` 通过
+- 真实网络验收（2026-12-29，官方 v0.28.2）：真实 DeepSeek（`deepseek-flash`）与 OpenCode Go（`deepseek-v4.1-flash`）分别通过 3 项环境变量门控验收——多轮长程与整段会话摘要压缩（第 3 轮触发 `Summarized 2 earlier turns`，压缩后仍能回忆起第一轮编号）、429 限流重试（本地回环代理在真实 provider 链路上注入两次 429 + `Retry-After: 0`，gaiacpp 重试后拿回真实回答）、真实 `file_write` 审批全链路（允许一次 / 拒绝 / 宿主超时 / 显式 auto / 本会话始终允许及后续免审批）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
+- 测试：46 个前端单元测试通过；49 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试；另含 3 个默认跳过的真实网络验收测试，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 后运行）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 
-Phase 1.5 后续：真实多轮长程验收（真实 DeepSeek/OpenCode 网络、上下文压缩、限流重试与审批全链路尚待复跑）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
 Phase 3：独立自动化 Edge（CDP、专用 profile、`/browser`）；对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 Phase 4：自我改进（guardian/memory/self、干跑、回滚）
 Phase 5：多 Agent Hub、`/agent`、MCP
@@ -135,6 +135,16 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocaptur
 
 本地 OpenAI 兼容 mock 可用 `JIANPI_GAIACPP_SMOKE_BASE_URL` / `JIANPI_GAIACPP_SMOKE_MODEL` 覆盖地址和模型；不要把真实 Key 发到不可信的 mock 服务。
 
+真实多轮长程验收同样默认不跑（需要已保存的 `provider/deepseek` 或 `provider/opencode` 真实凭据与网络）：
+
+```powershell
+$env:JIANPI_GAIACPP_REAL_ACCEPTANCE = "1"
+$env:JIANPI_HOME = "src-tauri\target\gaiacpp-accept"
+cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --nocapture --test-threads=1
+```
+
+可选：`JIANPI_GAIACPP_SMOKE_PROVIDER=opencode-go` 切到 OpenCode Go，`JIANPI_GAIACPP_SMOKE_MODEL` 指定模型，`JIANPI_GAIACPP_ACCEPTANCE_EFFORT` 覆盖思考等级。数据目录请放在非隐藏路径（如上面的 `target` 目录）：gaiacpp 对位于点开头隐藏目录的 workspace 不提供“始终允许”，会让 always 审批用例失败。
+
 ## 目录
 
 - `src/`：Preact 前端（单对话框）
@@ -182,7 +192,7 @@ WebView 缓存都在这里），不会静默退出。
 
 - Pi 未配置模型 Key 时，对话会返回 “No API key found”；先 `/key deepseek`。
 - gaiacpp 已随主程序内置，无需另装；Pi 内核仍使用已安装的 Pi（`pi.cmd` / `pi.exe`），Pi 的自动下载运行时尚未实现。
-- sidecar 接入当前基于 gaiacpp v0.28.2 官方二进制（API contract 2.27）；宿主自行通过随机回环端口启动，不依赖外部 GAIA daemon。宿主仅从前端持久化文本构造上下文；工具调用/结果不重放，sidecar 会话状态不跨应用重启。真实多轮长程模型验收（含压缩与限流重试）仍未完整覆盖。
+- sidecar 接入当前基于 gaiacpp v0.28.2 官方二进制（API contract 2.27）；宿主自行通过随机回环端口启动，不依赖外部 GAIA daemon。宿主仅从前端持久化文本构造上下文；工具调用/结果不重放，sidecar 会话状态（含摘要与始终允许授权）不跨应用重启。真实多轮长程、摘要压缩、429 重试与审批全链路已用真实 DeepSeek 与 OpenCode Go 通过环境变量门控验收（429 由本地回环代理注入到真实 provider 链路；桌面 UI 点击级验收未纳入自动化）；摘要压缩预算依赖 `--ctx-size`，过小时会退化为丢弃最旧轮次。
 - 语音只走 DeepSeek 在线接口（`POST /v1/tools/asr`、`POST /v1/tools/tts`），不会回退到本地/系统 TTS；单次录音上限 120 秒、8 MiB，TTS 单次上限 10000 字符；`/voice` 在 Pi 与 gaiacpp 两种内核下都可用（宿主侧能力）。
 - gaiacpp 的 `web_search` 依赖宿主本地搜索桥：没有代理时直连 Bing 的网页 HTML（不是官方搜索 API）；有代理时先经代理访问 DuckDuckGo HTML，失败再经代理查 Bing。Bing 页面结构变化时可能返回空结果/`HTTP 502`；只支持 HTTP(S) 代理，不支持 SOCKS，代理 URL 不能内嵌账号密码；`/proxy` 只能在 gaiacpp 的 web_search 搜索桥上生效，不影响其他内核或工具的网络请求。
 - `/browser`、`/self`、`/agent` 仅为占位，后续阶段实现。

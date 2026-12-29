@@ -31,7 +31,7 @@
 7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
 8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
 9. **gaiacpp 默认手动审批，自动模式由用户显式开启**：`gaiacpp.approvalMode` 默认 `manual`；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。`manual` 模式下 `needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）；用户通过 `/approval auto` 或标题栏审批标签显式切到 `auto` 后，宿主自动回执 `allow` 并记录 `approval_resolved(reason=auto)`，切回 `manual` 立即恢复逐次审批。
-10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，前端只持久化显示历史，并在 sidecar 每轮请求中回传 user/assistant 文本上下文（不含工具/思考/审批细节）；sidecar session ID 仅在进程内有效，不承诺内部状态跨应用重启。gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
+10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，前端只持久化显示历史，并在 sidecar 每轮请求中把 user/assistant 文本按完整轮次（`turns` + `turns_complete`）回传以启用整段会话摘要压缩（不含工具/思考/审批细节），同时通过 `working_directory` / `allowed_paths` 下发 workspace 与专用临时目录（sidecar 不读取 `--cwd` / `--allow-dir`）；sidecar session ID 仅在进程内有效，不承诺内部状态跨应用重启。gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
 
 ## 3. 技术栈与目录
 
