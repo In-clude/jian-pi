@@ -1,6 +1,6 @@
 # gaiacpp daemon sidecar 显式 `nativeToolCalls` 支持方案
 
-状态：**已在本地实现并验证（2026-12-24）**。补丁由用户在 `amd/gaia` 工作树（基线 `bc029febf`）上完成并编译；简 Pi 已内置该二进制及运行时 DLL。尚未向上游提交 PR。以下第 1–8 节保留提出方案时的原始分析，基线为 `v0.28.0` 与 `v0.28.2-rc12` 源码/二进制；本地实现与验证结果见第 10 节。
+状态：**相关 PR 已合并入上游，随官方 v0.28.2 发布（2026-12-29 简 Pi 已切换为官方二进制）**。补丁由用户在 `amd/gaia` 工作树（基线 `bc029febf`）上完成，官方 v0.28.2 release 构建已包含 daemon sidecar 对显式 `--native-tools` 与 `GAIA_RESEND_REASONING` 的支持；简 Pi 不再内置本地编译产物及运行时 DLL。以下第 1–8 节保留提出方案时的原始分析，基线为 `v0.28.0` 与 `v0.28.2-rc12` 源码/二进制；本地实现与验证结果见第 10 节。
 
 ## 1. 背景
 
@@ -215,7 +215,7 @@ if (opts_.nativeToolCalls.has_value()) {
 - `cpp/agents/gaiacpp/sidecar.cpp`：显式策略优先，缺省保持 `fireworks.* -> Always / 其它 -> Auto`；`ensureAgent()` 应用 `cfg.resendReasoning = opts_.resendReasoning`。
 - 同时补充 `cpp/tests/test_gaiacpp_sidecar.cpp` 及 `cpp/README.md`、`docs/cpp/gaia-agent.mdx`、`docs/cpp/gaiacpp-reference.mdx`、`util/gen_cpp_doc_tables.py`。
 
-本地编译产物 `gaiacpp 0.28.2`（12,327,936 字节，SHA-256 `8eb4a5ab8473dcc8d6745cc05ade9d2ab671acfcb04e965c192d5287fb493356`）为动态链接 MSVC 构建，依赖同目录的 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll`；简 Pi 已把三个 DLL 一并嵌入并在首次启动时解压到 `<数据目录>/runtime/gaiacpp/0.28.2/`。
+本地编译产物 `gaiacpp 0.28.2`（12,327,936 字节，SHA-256 `8eb4a5ab8473dcc8d6745cc05ade9d2ab671acfcb04e965c192d5287fb493356`）为动态链接 MSVC 构建，依赖同目录的 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll`；当时简 Pi 已把三个 DLL 一并嵌入并在首次启动时解压到 `<数据目录>/runtime/gaiacpp/0.28.2/`（2026-12-29 起改为官方单文件二进制，不再内嵌这三个 DLL）。
 
 真实 sidecar 回归（官方 DeepSeek `deepseek-flash`、`--effort high`、`--native-tools always`、`GAIA_RESEND_REASONING=1`）：
 

@@ -54,7 +54,7 @@
 | `src-tauri/src/runtime.rs` | Pi RPC 子进程、JSONL、事件 |
 | `src-tauri/src/gaiacpp.rs` | gaiacpp `--stdio` 子进程、JSONL、审批/超时、取消、进程监督 |
 | `src-tauri/src/voice.rs` | DeepSeek 在线 ASR/TTS 客户端、探针、语音配置状态 |
-| `src-tauri/resources/gaiacpp.exe` | 内置 gaiacpp v0.28.2 Windows x64 二进制（本地补丁版，`include_bytes!` 嵌入主程序，MIT）；同目录 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 为随附运行时依赖 |
+| `src-tauri/resources/gaiacpp.exe` | 内置 amd/gaia 官方 v0.28.2 release 的 gaiacpp Windows x64 单文件二进制（静态链接，无随附 DLL，`include_bytes!` 嵌入主程序，MIT） |
 | `src-tauri/src/commands.rs` | Tauri 命令、密钥、CLI、窗口 |
 | `src-tauri/src/tray.rs` | 原生 Win32 托盘 |
 | `src-tauri/src/config.rs` | 配置、数据目录、原子保存 |
@@ -152,7 +152,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 
 - 启动：`gaiacpp --stdio --cwd <gaiacpp.workspace 或 <root>/workspace> --base-url <.../v1> -m <model> --api-key-env <ENV> --native-tools always --ctx-size <N> --max-tokens <N> --allow-dir <root>/gaiacpp/tmp`；`gaiacpp.effort` 默认 `high`，非空时加 `--effort <word>`（显式清空则不传）。`baseUrl` 必须以 `/v1` 结尾；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`
 - 环境变量：`GAIA_HOME=<root>/gaiacpp/home`、`GAIA_RESEND_REASONING=1`、`GAIA_REASONING_BUDGET=32768`，并把 `TEMP` / `TMP` / `TMPDIR` 指向 `<root>/gaiacpp/tmp`（启动前自动创建，配合 `--allow-dir` 让 bash/脚本可写临时目录）；只通过子进程环境注入对应 provider 的 API Key，不进入命令行/配置/日志
-- 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的 v0.28.2 本地补丁版二进制在首次使用时从主程序解压到托管路径，并同目录解压 OpenSSL/zlib 运行时 DLL（均设为 Medium 完整性）；启动前执行 `--version` 校验 `gaiacpp.managedVersion`（配置 v4 内置默认 `0.28.2`，v3 旧默认 `0.28.0` 且未指定自定义 `binary` 时一次性迁移）
+- 二进制：`gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → 内置解压/托管路径 `<root>/runtime/gaiacpp/<managedVersion>/gaiacpp.exe` → PATH；内置的官方 v0.28.2 单文件二进制在首次使用时从主程序解压到托管路径（设为 Medium 完整性），并清理旧版本地补丁构建遗留的同目录 DLL；启动前执行 `--version` 校验 `gaiacpp.managedVersion`（配置 v4 内置默认 `0.28.2`，v3 旧默认 `0.28.0` 且未指定自定义 `binary` 时一次性迁移）
 - stdin 行：`{"gaia_query":"..."}`、`{"gaia_control":"cancel"}`、`{"gaia_control":"tool_decision","decision":"allow|deny|always|timeout","confirm_id":"..."}`、`{"gaia_control":"clear_history"}`；一次 query 串行，运行中拒绝新 query 或 `clear_history`，中止走并发 control
 - provider：`deepseek`（`https://api.deepseek.com/v1`）、`opencode-go`（`https://opencode.ai/inference/go/openai/v1`）、`opencode`（`https://opencode.ai/inference/openai/v1`）；后两者复用凭据 `provider/opencode`（`OPENCODE_API_KEY`），默认模型 `deepseek-v4.1-flash`。gaiacpp 没有自定义 header 参数，OpenCode 必需的 `x-opencode-session` 由宿主本地 127.0.0.1 代理注入并转发流式响应；代理不记录 Authorization/Key
 - stdout 事件：`status`、`token`、`tool_call`、`tool_result`、`needs_confirmation`、`final`、`error`；每个 query 恰好一个终结事件。`tool_call`/`tool_result` 没有 id，前端按最近同名运行中卡片归并。单行上限 8 MB，超限停止并落 Failed
@@ -220,7 +220,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 ## 11. 分阶段范围
 
 - **Phase 0/1（当前基础）**：Tauri 壳、Pi RPC、单窗口、斜杠命令、托盘/单实例/自启、密钥、配置、发布
-- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（`--stdio` JSONL）为默认内核，已完成协议、审批、宿主、前端适配并内置 v0.28.2 本地补丁版二进制；Pi RPC 路径保留为可选内核，不删除；不启用 daemon sidecar、不自动迁移旧会话。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
+- **Phase 1.5（默认内核已切换）**：以 amd/gaia 的 C++17 `gaiacpp`（`--stdio` JSONL）为默认内核，已完成协议、审批、宿主、前端适配并内置官方 v0.28.2 单文件二进制；Pi RPC 路径保留为可选内核，不删除；不启用 daemon sidecar、不自动迁移旧会话。详细计划与验收记录见 `docs/gaiacpp-adapter-plan.md`
 - **Phase 2（已完成）**：DeepSeek 在线 ASR/TTS（`/v1/tools/asr`、`/v1/tools/tts`）、圆球四态（idle/listening/thinking/speaking）、`/voice` 语音开关/音色/自动朗读/探针；不做本地/系统 TTS 回退
 - **Phase 3**：独立 Edge 自动化（CDP、profile、页面快照、截图、人工接管）与对电脑的操作（屏幕截图、鼠标/键盘输入、窗口与应用控制）
 - **Phase 4**：自我改进（guardian/memory/self、提案、diff、应用、回滚）

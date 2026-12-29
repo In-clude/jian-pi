@@ -1,22 +1,16 @@
 # 内置 gaiacpp
 
 - 可执行文件：`gaiacpp.exe`
-- 版本：`gaiacpp 0.28.2`（Windows x64，本地基于 amd/gaia `bc029febf` 源码编译）
-- 来源：本地补丁构建，不是官方二进制。相对上游基线包含：
-  - daemon sidecar 读取并应用显式 `--native-tools auto|always|never`；
-  - daemon sidecar 支持 `GAIA_RESEND_REASONING=1`，在原生工具调用轮次回传 `reasoning_content`。
-- `gaiacpp.exe` SHA-256：`8eb4a5ab8473dcc8d6745cc05ade9d2ab671acfcb04e965c192d5287fb493356`
-- `gaiacpp.exe` 大小：`12,327,936` 字节
-- 许可证：MIT，见同目录 `gaiacpp-LICENSE.md`
+- 版本：`gaiacpp 0.28.2`（Windows x64）
+- 来源：amd/gaia 官方 v0.28.2 release 的 `gaiacpp-windows-x64.exe`（官方同时发布 `gaiacpp-windows-x64.zip`）
+  - Release：<https://github.com/amd/gaia/releases/tag/v0.28.2>
+  - 资产：<https://github.com/amd/gaia/releases/download/v0.28.2/gaiacpp-windows-x64.exe>
+  - 官方校验清单：<https://github.com/amd/gaia/releases/download/v0.28.2/gaiacpp-SHA256SUMS.txt>
+- `gaiacpp.exe` SHA-256：`16fcc645554b4a63abae551ff7967625fcc4fd8232d05d3602a9a09bc4bdb719`（与官方校验清单一致）
+- `gaiacpp.exe` 大小：`17,927,168` 字节
+- 构建形态：官方单文件静态链接构建，仅依赖系统 DLL，不再随附 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll`
+- 许可证：MIT，见同目录 `gaiacpp-LICENSE.md`（取自官方 zip）；官方 zip 附带的第三方声明见 `gaiacpp-THIRD_PARTY_NOTICES.md`
+- 上游修复：官方 v0.28.2 的 daemon sidecar 已应用 `--native-tools always` 并支持 `GAIA_RESEND_REASONING=1`（相关 PR 已合并），简 Pi 直接使用官方二进制，不再内置本地补丁构建。
 
-本地 MSVC 编译产物动态依赖 OpenSSL/zlib，以下 DLL 与主程序一同嵌入：
-
-| 文件 | 大小（字节） | SHA-256 | 许可证 |
-| --- | ---: | --- | --- |
-| `libssl-3-x64.dll` | 861,184 | `42bd33ab8598597535a7dea6a3a66969795af6bac9958d71b2d61a5ba3c2f864` | OpenSSL，见 `gaiacpp-OpenSSL-LICENSE.txt` |
-| `libcrypto-3-x64.dll` | 5,176,832 | `41e190627d215eba736bb536e76e32d59c69c4c2e5b20861db4dbda6689bd338` | OpenSSL，见 `gaiacpp-OpenSSL-LICENSE.txt` |
-| `libz.dll` | 91,648 | `66adb7eb159c34553ef16d8f5ef64467df9a803c9732d72507689cbde3bbf518` | zlib，见 `gaiacpp-zlib-LICENSE.txt` |
-
-构建时通过 `include_bytes!` 嵌入 `jian-pi.exe`；首次启动把四个文件解压到
-`<数据目录>/runtime/gaiacpp/0.28.2/`，并把它们设为 Medium 完整性。仍可用
-`gaiacpp.binary` 或 `JIANPI_GAIACPP_BIN` 覆盖内置二进制（此时需自行确保 DLL 可被加载）。
+构建时通过 `include_bytes!` 嵌入 `jian-pi.exe`；首次使用解压到
+`<数据目录>/runtime/gaiacpp/0.28.2/gaiacpp.exe` 并设为 Medium 完整性；从旧版本地补丁构建升级时会清理同目录遗留的 DLL。仍可用 `gaiacpp.binary` 或 `JIANPI_GAIACPP_BIN` 覆盖内置二进制。

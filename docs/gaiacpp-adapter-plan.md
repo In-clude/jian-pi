@@ -1,6 +1,6 @@
 # Phase 1.5：gaiacpp 可选内核适配
 
-状态：**2026-12-22 更新：gaiacpp v0.28.0 已从 `--stdio` 接入迁移到宿主直启的 loopback HTTP+SSE sidecar；真实内置二进制 `/health`、version、query SSE 已探测；假 sidecar 覆盖与 Rust 全套测试尚在收敛/验证，前端 typecheck 通过、command gating 单测需同步新增命令；真实 DeepSeek 多轮验收仍未完成。**
+状态：**2026-12-29 更新：默认内核 gaiacpp 已切换为 amd/gaia 官方 v0.28.2 release 的单文件二进制（不再内置本地补丁版）；宿主直启 loopback HTTP+SSE sidecar，API contract 2.27。**
 
 目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
 `gaiacpp` 作为可选内核并完成验证，保留 Pi RPC 路径作为可选内核。当前按用户要求已将
@@ -165,7 +165,19 @@ stdio 协议在 v0.28.0 的 Windows 二进制上不稳定；审批 / 取消无�
 
 - 问题：v0.28.0 与 v0.28.2-rc12 的 daemon sidecar 不读取 `--native-tools`，退回文本 JSON 工具协议；设置 `reasoning_effort`（如 `high`）后，官方 DeepSeek 与 OpenCode Go 多步工具调用会漂移输出 DSML 原始标记，gaiacpp 当正文透传、工具不执行。完整分析与上游方案见 `docs/gaiacpp-daemon-native-tools.md`。
 - 修复：本地基于 amd/gaia `bc029febf` 打补丁编译 `gaiacpp 0.28.2`，daemon 读取 `--native-tools auto|always|never` 并在每轮应用显式值；新增 `GAIA_RESEND_REASONING=0|1` 使原生工具调用轮次回传 `reasoning_content`。
-- 内置：`src-tauri/resources/gaiacpp.exe`（12,327,936 字节，SHA-256 `8eb4a5ab…93356`）为动态链接构建，同时内置 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 及 OpenSSL/zlib 许可证；首次启动解压到 `<数据目录>/runtime/gaiacpp/0.28.2/` 并设为 Medium 完整性。
+- 内置（当时）：`src-tauri/resources/gaiacpp.exe`（12,327,936 字节，SHA-256 `8eb4a5ab…93356`）为动态链接构建，同时内置 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 及 OpenSSL/zlib 许可证；首次启动解压到 `<数据目录>/runtime/gaiacpp/0.28.2/` 并设为 Medium 完整性。2026-12-29 起已改为官方单文件二进制。
 - 配置：内置默认 `gaiacpp.managedVersion` 升为 `0.28.2`，配置版本升为 v4；v3 及以前仍使用内置默认 `0.28.0` 且 `binary` 为空的配置一次性迁移到 `0.28.2`，自定义 `binary` 或显式固定的其它版本不覆盖。
 - 验收：Rust 41 项测试通过（含解压内置 exe+DLL 并执行 `--version`）；真实 sidecar + 官方 DeepSeek `deepseek-flash` + `effort=high` 单步与多步巡检（此前必现泄漏的 prompt）全部原生 `tool_calls` 执行成功、无原始 DSML 输出；默认不传 `--native-tools` 时仍保持 `Auto` 旧行为。OpenCode Go 因 402 额度未复测。
 - 构建验证（2026-12-24）：`npm run typecheck`、`npm test`（44 项）、`cargo check`、`cargo test`（41 项，含解压内置 exe+DLL 并 `--version`）通过；按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功：`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.46 MiB（34,040,088 字节，SHA-256 `e78c3456e8ca965399fc2f37dc85b1c4736897ca163e6193a580d690694443a1`），`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.87 MiB（9,303,008 字节，SHA-256 `d1aeea8d9d2ba961ee2505dd7fe86676fbbac3ec6fa784f129df8c38186a97cc`）；四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性，主程序含 `C:\cargo\registry\src` 且不含构建账户 `.cargo` 路径。用临时数据目录与旧版 v3 配置（`managedVersion: 0.28.0`）实际启动 `release/jian-pi.exe`：成功解压 `runtime/gaiacpp/0.28.2/gaiacpp.exe` 与 3 个 DLL，并拉起 sidecar（命令行含 `--native-tools always --effort high`）。
+
+## 2026-12-29 内核切换：改用官方 v0.28.2 release 二进制
+
+- 背景：用户相关 PR 已合并入 amd/gaia v0.28.2，官方 release 构建已包含 daemon sidecar 对 `--native-tools` 与 `GAIA_RESEND_REASONING` 的支持；简 Pi 不再使用本地补丁编译产物。
+- 官方资产：`gaiacpp-windows-x64.exe`（release v0.28.2，2026-12-26 发布），SHA-256 `16fcc645554b4a63abae551ff7967625fcc4fd8232d05d3602a9a09bc4bdb719`，与官方 `gaiacpp-SHA256SUMS.txt` 一致；大小 17,927,168 字节。官方 zip 仅含 `gaiacpp.exe`、`LICENSE.md`、`THIRD_PARTY_NOTICES.md`，可执行文件静态链接、仅依赖系统 DLL。
+- 内置文件：`src-tauri/resources/gaiacpp.exe` 替换为官方二进制；移除 `libssl-3-x64.dll`、`libcrypto-3-x64.dll`、`libz.dll` 及对应的 OpenSSL/zlib 许可证，保留官方 MIT 许可证并加入官方第三方声明。
+- 宿主改动：`src-tauri/src/gaiacpp.rs` 去掉三个 DLL 的 `include_bytes!` 与解压逻辑；首次使用仍解压到 `<数据目录>/runtime/gaiacpp/0.28.2/gaiacpp.exe` 并设为 Medium 完整性，同时清理旧版本地补丁构建遗留在该目录的 3 个 DLL。配置版本与默认 `managedVersion: "0.28.2"` 不变。
+- 二进制验证：官方 exe `--version` 输出 `gaiacpp 0.28.2`；最小 PATH 下可独立运行，导入表仅系统 DLL。直启 sidecar 探测 `/health` 正常，`/v1/gaia/version` 返回 `version: 0.28.2`、`apiVersion: 2.27`。
+- 原生工具回归（本地 mock OpenAI 端点）：主请求携带 39 个 `tools`、`tool_choice` 与 `reasoning_effort: high`；流式原生 `tool_calls` 触发真实 `bash_execute`（`SIDE_DONE`），后续请求 assistant 消息带回 `tool_calls` 与 `reasoning_content`，工具结果按 `tool_call_id` 回传，最终 `final` 正常且无 DSML 泄漏。
+- 测试验证（2026-12-29）：`npm run typecheck`、`npm test`（46 项）、`cargo check`、`cargo test`（45 项，含解压内置官方 exe、`--version` 校验与清理旧版遗留 DLL）全部通过。
+- 发布验证（2026-12-29）：按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功。`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.03 MiB（33,581,336 字节，SHA-256 `a8d53994888bca8f86d7230e136b1514f9e2fae0ad4503c9121eaa50cde6665d`）；`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.69 MiB（9,108,664 字节，SHA-256 `dccc326200bcf22104340024a5a3d8fca0f2e50009484925935a8d130730d36b`）。四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性；主程序含 `C:\cargo\registry\src`、不含构建账户 `.cargo` 路径，且包含官方 gaiacpp exe 的完整字节。
+- 实机验证：用临时 `JIANPI_HOME` 启动 `release/jian-pi.exe`（预先在托管目录放置旧 DLL 与旧尺寸 exe），成功替换为官方 `gaiacpp.exe`（SHA-256 `16fcc645…db719`）并清理 3 个旧 DLL；子进程以 `--native-tools always --effort high` 启动 sidecar，窗口状态显示“就绪 · gaiacpp 核心已就绪”。

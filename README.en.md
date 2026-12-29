@@ -88,9 +88,9 @@ When auto-speak is enabled, JianPi reads only the assistant's body text before a
 
 ## gaiacpp (default core)
 
-gaiacpp is an [amd/gaia](https://github.com/amd/gaia)-derived C++17 agent core. JianPi embeds a locally patched v0.28.2 Windows x64 build (`src-tauri/resources/gaiacpp.exe`, MIT) together with its `libssl-3-x64.dll`, `libcrypto-3-x64.dll`, and `libz.dll` runtime dependencies. On first use they are extracted to `<data dir>/runtime/gaiacpp/<managedVersion>/` and marked Medium integrity. Hashes, source provenance, and licenses are documented in [`src-tauri/resources/README.md`](src-tauri/resources/README.md).
+gaiacpp is an [amd/gaia](https://github.com/amd/gaia)-derived C++17 agent core. JianPi embeds the official amd/gaia v0.28.2 Windows x64 release binary (`src-tauri/resources/gaiacpp.exe`, MIT). It is a statically linked single executable with no bundled DLLs. On first use it is extracted to `<data dir>/runtime/gaiacpp/<managedVersion>/` and marked Medium integrity; legacy runtime DLLs left by older locally patched builds are removed from that directory. Hashes, source provenance, and licenses are documented in [`src-tauri/resources/README.md`](src-tauri/resources/README.md).
 
-Binary lookup order is `gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → the managed path above → `PATH`. Before launch, the host checks `--version` against `gaiacpp.managedVersion`. If you override the binary, you are responsible for providing compatible runtime DLLs.
+Binary lookup order is `gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → the managed path above → `PATH`. Before launch, the host checks `--version` against `gaiacpp.managedVersion`. If you override the binary, make sure it is compatible with the version and sidecar contract expected by the host.
 
 The host starts the sidecar on loopback with:
 
@@ -286,8 +286,8 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 
 ### Build artifacts
 
-- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.55 MiB (34,134,808 bytes), including the bundled gaiacpp v0.28.2 build and its runtime DLLs. Microsoft Edge WebView2 Runtime is still required.
-- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.89 MiB (9,326,576 bytes).
+- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.03 MiB (33,581,336 bytes), including the official gaiacpp v0.28.2 single-file binary. Microsoft Edge WebView2 Runtime is still required.
+- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.69 MiB (9,108,664 bytes).
 - The copies in `release/` are signed with the local development certificate `JianPi Local Signing` and set to Medium integrity.
 
 ## Repository layout

@@ -384,7 +384,7 @@ pub fn load(root: &Path) -> AppConfig {
                     cfg.gaiacpp.effort = "high".into();
                 }
             }
-            // v3 及以前内置 gaiacpp 默认 0.28.0；v4 起内置 0.28.2（修复 sidecar 忽略 --native-tools）。
+            // v3 及以前内置 gaiacpp 默认 0.28.0；v4 起内置 0.28.2（官方构建，sidecar 已支持 --native-tools）。
             // 只迁移仍在使用内置默认版本的配置，不覆盖自定义 binary 或显式指定的其它版本。
             if cfg.version < 4 {
                 cfg.version = 4;

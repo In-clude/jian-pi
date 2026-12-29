@@ -25,14 +25,11 @@ const DEFAULT_MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SIDE_CAR_BIND: &str = "127.0.0.1";
 const STDERR_TAIL_LINES: usize = 12;
 pub const BUNDLED_GAIACPP_VERSION: &str = "0.28.2";
-// 随主程序内置 gaiacpp v0.28.2（Windows x64，含 daemon --native-tools 补丁）；
-// 本地 MSVC 编译产物依赖 OpenSSL/zlib 运行时 DLL，首次使用时一并解压到数据目录。
+// 随主程序内置 amd/gaia 官方 v0.28.2 release 的 Windows x64 单文件构建（静态链接，无随附 DLL）；
+// 首次使用时解压到数据目录，安装包与绿色版都无需另带文件。
 const BUNDLED_GAIACPP: &[u8] = include_bytes!("../resources/gaiacpp.exe");
-const BUNDLED_GAIACPP_DLLS: &[(&str, &[u8])] = &[
-    ("libssl-3-x64.dll", include_bytes!("../resources/libssl-3-x64.dll")),
-    ("libcrypto-3-x64.dll", include_bytes!("../resources/libcrypto-3-x64.dll")),
-    ("libz.dll", include_bytes!("../resources/libz.dll")),
-];
+// 旧版本地补丁构建曾随附这些 DLL；切到官方单文件后清理托管目录里的遗留副本。
+const LEGACY_BUNDLED_GAIACPP_DLLS: &[&str] = &["libssl-3-x64.dll", "libcrypto-3-x64.dll", "libz.dll"];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1960,59 +1957,58 @@ fn ensure_medium_integrity(path: &Path) -> Result<(), String> {
 }
 
 fn bundled_gaiacpp_complete(dest: &Path) -> bool {
-    let matches = |path: &Path, bytes: &[u8]| {
-        std::fs::metadata(path)
-            .map(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-            .unwrap_or(false)
-    };
-    let Some(dir) = dest.parent() else {
-        return false;
-    };
-    matches(dest, BUNDLED_GAIACPP)
-        && BUNDLED_GAIACPP_DLLS
-            .iter()
-            .all(|(name, bytes)| matches(&dir.join(name), bytes))
+    std::fs::metadata(dest)
+        .map(|meta| meta.is_file() && meta.len() == BUNDLED_GAIACPP.len() as u64)
+        .unwrap_or(false)
+}
+
+fn remove_legacy_bundled_gaiacpp_dlls(dir: &Path) {
+    for name in LEGACY_BUNDLED_GAIACPP_DLLS {
+        let path = dir.join(name);
+        if path.is_file() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("无法清理旧版随附 DLL（{}）：{e}", path.display());
+            }
+        }
+    }
 }
 
 fn ensure_bundled_gaiacpp(root: &Path) -> Result<PathBuf, String> {
     let dest = bundled_gaiacpp_path(root);
-    let dir = dest.parent().ok_or("内置 gaiacpp 目标路径无效")?;
     if bundled_gaiacpp_complete(&dest) {
         #[cfg(windows)]
-        for (name, _) in std::iter::once(("gaiacpp.exe", &[][..])).chain(BUNDLED_GAIACPP_DLLS.iter().copied()) {
-            let path = if name == "gaiacpp.exe" { dest.clone() } else { dir.join(name) };
-            if let Err(e) = ensure_medium_integrity(&path) {
-                tracing::warn!("{e}");
-            }
+        if let Err(e) = ensure_medium_integrity(&dest) {
+            tracing::warn!("{e}");
+        }
+        if let Some(dir) = dest.parent() {
+            remove_legacy_bundled_gaiacpp_dlls(dir);
         }
         return Ok(dest);
     }
+    let dir = dest.parent().ok_or("内置 gaiacpp 目标路径无效")?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("无法创建内置 gaiacpp 目录（{}）：{e}", dir.display()))?;
-    let files = std::iter::once(("gaiacpp.exe", BUNDLED_GAIACPP)).chain(BUNDLED_GAIACPP_DLLS.iter().copied());
-    for (name, bytes) in files {
-        let target = if name == "gaiacpp.exe" { dest.clone() } else { dir.join(name) };
-        let tmp = dir.join(format!(
-            "{name}.{}.{}.tmp",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        if let Err(e) = std::fs::write(&tmp, bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("无法写出内置 gaiacpp 运行时文件 {name}：{e}"));
-        }
-        if target.exists() {
-            let _ = std::fs::remove_file(&target);
-        }
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("无法启用内置 gaiacpp 运行时文件（{}）：{e}", target.display()));
-        }
-        #[cfg(windows)]
-        if let Err(e) = ensure_medium_integrity(&target) {
-            tracing::warn!("{e}");
-        }
+    let tmp = dir.join(format!(
+        "gaiacpp.exe.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(e) = std::fs::write(&tmp, BUNDLED_GAIACPP) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法写出内置 gaiacpp：{e}"));
     }
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法启用内置 gaiacpp（{}）：{e}", dest.display()));
+    }
+    #[cfg(windows)]
+    if let Err(e) = ensure_medium_integrity(&dest) {
+        tracing::warn!("{e}");
+    }
+    remove_legacy_bundled_gaiacpp_dlls(dir);
     Ok(dest)
 }
 
@@ -2415,21 +2411,8 @@ if (scenario === "no_ready") {
     #[test]
     fn bundled_gaiacpp_is_the_expected_v0282_windows_binary() {
         assert_eq!(BUNDLED_GAIACPP_VERSION, "0.28.2");
-        assert_eq!(BUNDLED_GAIACPP.len(), 12_327_936);
+        assert_eq!(BUNDLED_GAIACPP.len(), 17_927_168);
         assert!(BUNDLED_GAIACPP.starts_with(b"MZ"));
-        let dll_size = |name: &str| {
-            BUNDLED_GAIACPP_DLLS
-                .iter()
-                .find(|(candidate, _)| *candidate == name)
-                .map(|(_, bytes)| bytes.len())
-                .unwrap_or(0)
-        };
-        assert_eq!(dll_size("libssl-3-x64.dll"), 861_184);
-        assert_eq!(dll_size("libcrypto-3-x64.dll"), 5_176_832);
-        assert_eq!(dll_size("libz.dll"), 91_648);
-        assert!(BUNDLED_GAIACPP_DLLS
-            .iter()
-            .all(|(name, bytes)| name.ends_with(".dll") && bytes.starts_with(b"MZ")));
     }
 
     #[test]
@@ -2547,6 +2530,12 @@ if (scenario === "no_ready") {
     async fn bundled_gaiacpp_extracts_to_managed_path_and_probes_version() {
         let root = temp_dir("bundled");
         let _cleanup = Cleanup(root.clone());
+        // 模拟从旧版本地补丁构建升级：托管目录里还留着随附 DLL。
+        let managed_dir = root.join("runtime").join("gaiacpp").join("0.28.2");
+        fs::create_dir_all(&managed_dir).unwrap();
+        for name in LEGACY_BUNDLED_GAIACPP_DLLS {
+            fs::write(managed_dir.join(name), b"legacy dll").unwrap();
+        }
         let path = ensure_bundled_gaiacpp(&root).expect("extract bundled gaiacpp");
         assert_eq!(
             path,
@@ -2559,20 +2548,17 @@ if (scenario === "no_ready") {
             fs::metadata(&path).expect("extracted metadata").len() as usize,
             BUNDLED_GAIACPP.len()
         );
-        let managed_dir = path.parent().unwrap();
-        for (name, bytes) in BUNDLED_GAIACPP_DLLS {
-            let extracted = managed_dir.join(name);
-            assert_eq!(
-                fs::metadata(&extracted).expect("extracted dll metadata").len() as usize,
-                bytes.len(),
-                "unexpected size for {name}"
+        for name in LEGACY_BUNDLED_GAIACPP_DLLS {
+            assert!(
+                !managed_dir.join(name).exists(),
+                "legacy dll {name} should be removed"
             );
         }
         let output = probe_version(path.to_str().unwrap(), &[])
             .await
             .expect("bundled gaiacpp --version");
         assert!(version_matches(&output, "0.28.2"));
-        // 已存在且大小一致时直接复用，不会每次重写 12 MB 的运行时。
+        // 已存在且大小一致时直接复用，不会每次重写 18 MB 的运行时。
         assert_eq!(ensure_bundled_gaiacpp(&root).unwrap(), path);
     }
 
