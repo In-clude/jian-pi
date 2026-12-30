@@ -23,7 +23,7 @@ export function Composer({
 
   const query = text.startsWith("/") ? text.slice(1) : "";
   const core = activeCore.value;
-  const list = useMemo(() => filterCommands(query, core).slice(0, 12), [query, core]);
+  const list = useMemo(() => filterCommands(query, core), [query, core]);
   const menuOpen =
     text.startsWith("/") &&
     !menuDismissed &&
@@ -110,8 +110,7 @@ export function Composer({
     <div class="composer">
       {menuOpen && (
         <SlashMenu
-          query={query}
-          core={core}
+          commands={list}
           active={active}
           onHover={setActive}
           onPick={(cmd) => {

@@ -17,6 +17,7 @@ import {
   respondApproval,
   restartCore,
   setApprovalMode,
+  switchCore,
 } from "./agent";
 import {
   activeCore,
@@ -40,7 +41,7 @@ import {
   stopSpeaking,
 } from "./voice";
 import { call, isTauri } from "./ipc";
-import type { ApprovalDecision } from "./types";
+import type { ApprovalDecision, CoreName } from "./types";
 import { ChatHeader } from "./components/ChatHeader";
 import { Composer } from "./components/Composer";
 import { KeyPrompt } from "./components/KeyPrompt";
@@ -93,6 +94,10 @@ function proxySourceText(source: string): string {
     default:
       return source || "未知";
   }
+}
+
+function coreLabel(core: CoreName): string {
+  return core === "gaiacpp" ? "gaiacpp" : "Pi";
 }
 
 function describeProxy(status: Json, core: string): string[] {
@@ -419,6 +424,49 @@ export function App() {
         }
         return;
       }
+      case "core": {
+        const arg = args.trim().toLowerCase();
+        if (!arg || arg === "status") {
+          appendSystem(
+            `当前内核：${coreLabel(activeCore.value)}\n` +
+              "用法：/core pi|gaiacpp\n" +
+              "  /core gaiacpp — 停止 Pi，切换到 gaiacpp（HTTP+SSE sidecar）\n" +
+              "  /core pi — 停止 gaiacpp，切换到 Pi（RPC）\n" +
+              "切换会停止旧内核（未完成的运行随之中止），两边会话历史相互隔离。",
+            "内核",
+          );
+          return;
+        }
+        if (arg !== "pi" && arg !== "gaiacpp") {
+          appendSystem(`未知内核 “${args.trim()}”。用法：/core pi|gaiacpp`, "内核");
+          return;
+        }
+        if (arg === activeCore.value) {
+          appendSystem(
+            `当前已是 ${coreLabel(arg)} 内核。如需重启，请用 /reload。`,
+            "内核",
+          );
+          return;
+        }
+        try {
+          const result = await switchCore(arg);
+          if (result.startError) {
+            appendSystem(
+              `已切换到 ${coreLabel(arg)} 内核，但启动失败：${result.startError}\n` +
+                `修复后可用 /core ${arg} 或 /reload 重试。`,
+              "内核",
+            );
+          } else {
+            appendSystem(
+              `已切换到 ${coreLabel(arg)} 内核；旧内核进程已停止，两边会话不会混用。`,
+              "内核",
+            );
+          }
+        } catch (e) {
+          appendSystem(`切换内核失败：${String(e)}`, "内核");
+        }
+        return;
+      }
       case "doctor": {
         const boot = rec(await call<unknown>("get_bootstrap_state"));
         const tray = rec(await call<unknown>("tray_status"));
@@ -574,7 +622,7 @@ export function App() {
         if (path === "gaiacpp.approvalMode") applyApprovalMode(value);
         if (path === "core") {
           appendSystem(
-            `已设置 core = ${JSON.stringify(value)}。执行 /reload 后切换到新内核并隔离旧会话。`,
+            `已设置 core = ${JSON.stringify(value)}。执行 /reload 后切换到新内核并隔离旧会话；也可以直接用 /core pi|gaiacpp 一步切换。`,
             "配置",
           );
         } else {

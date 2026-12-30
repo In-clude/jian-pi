@@ -44,6 +44,7 @@ The repository's code is licensed under the [MIT License](LICENSE). Bundled thir
 | `/thinking` | Both | Set the thinking level or reasoning effort. |
 | `/abort`, `/steer`, `/follow` | Both | Abort the current run, inject a steering message, or append a follow-up instruction. |
 | `/reload` | Both | Restart the active core. |
+| `/core [pi\|gaiacpp\|status]` | Both | Show the active core or switch cores in either direction. |
 | `/voice` | Both | Voice settings, speech controls, and online probes. See [Voice](#voice). |
 | `/quit` | Both | Quit JianPi. |
 | `/provider [name] [model]` | gaiacpp only | Show or switch the gaiacpp provider and model preset. |
@@ -59,10 +60,11 @@ Application commands are executed by JianPi and are never forwarded to the model
 
 The `core` setting accepts only `"gaiacpp"` or `"pi"`. The two cores are never mixed in one session.
 
-- **Pi to gaiacpp:** run `/set core gaiacpp`, then `/reload`.
-- **gaiacpp to Pi:** edit `"core"` to `"pi"` in `<data dir>/config.json` and restart the app. gaiacpp mode does not expose `/set`.
+- `/core` or `/core status` shows the active core.
+- `/core pi` switches to Pi and `/core gaiacpp` switches back to gaiacpp. The host saves `core`, stops the old core, starts the target core, and isolates the previous core's session. An in-flight run is stopped with the old core.
+- `/core` does not restart a core that is already active; use `/reload` to restart it. In Pi mode, `/set core ...` followed by `/reload` continues to work as the two-step alternative.
 
-Switching stops the old core process and isolates the previous core's session. gaiacpp settings live under `gaiacpp.*`; Pi session, model, and workspace settings live under `agent.*` and are kept separate.
+gaiacpp settings live under `gaiacpp.*`; Pi session, model, and workspace settings live under `agent.*` and are kept separate.
 
 ### API keys
 
@@ -299,8 +301,8 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 
 ### Build artifacts
 
-- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.03 MiB (33,581,336 bytes), including the official gaiacpp v0.28.2 single-file binary. Microsoft Edge WebView2 Runtime is still required.
-- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.69 MiB (9,108,664 bytes).
+- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.08 MiB (33,642,776 bytes), including the official gaiacpp v0.28.2 single-file binary. Microsoft Edge WebView2 Runtime is still required.
+- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.70 MiB (9,127,520 bytes).
 - The copies in `release/` are signed with the local development certificate `JianPi Local Signing` and set to Medium integrity.
 
 ## Repository layout

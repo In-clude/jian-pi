@@ -1,32 +1,28 @@
-import { useEffect, useMemo, useRef } from "preact/hooks";
-import { filterCommands, type CommandSpec } from "../commands/registry";
-import type { CoreName } from "../types";
+import { useEffect, useRef } from "preact/hooks";
+import type { CommandSpec } from "../commands/registry";
 
 export function SlashMenu({
-  query,
-  core,
+  commands,
   active,
   onPick,
   onHover,
 }: {
-  query: string;
-  core: CoreName;
+  commands: CommandSpec[];
   active: number;
   onPick: (cmd: CommandSpec) => void;
   onHover: (index: number) => void;
 }) {
-  const list = useMemo(() => filterCommands(query, core).slice(0, 12), [query, core]);
   const activeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: "nearest" });
   }, [active]);
 
-  if (list.length === 0) return null;
+  if (commands.length === 0) return null;
 
   return (
     <div class="slash-menu" role="listbox" aria-label="斜杠命令">
-      {list.map((cmd, i) => (
+      {commands.map((cmd, i) => (
         <button
           key={`${cmd.source}:${cmd.name}`}
           ref={i === active ? activeRef : undefined}

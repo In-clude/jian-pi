@@ -48,6 +48,12 @@ const appCommands: CommandSpec[] = [
     source: "app",
   },
   {
+    name: "core",
+    summary: "查看/切换内核（pi / gaiacpp）",
+    args: "[pi|gaiacpp|status]",
+    source: "app",
+  },
+  {
     name: "provider",
     summary: "查看/切换 gaiacpp provider（deepseek / opencode-go / opencode）",
     args: "[name] [model]",
@@ -131,6 +137,7 @@ export const GAIACPP_COMMANDS: readonly string[] = [
   "models",
   "key",
   "reload",
+  "core",
   "clear",
   "quit",
   "doctor",

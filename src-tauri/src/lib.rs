@@ -250,6 +250,7 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_start,
             commands::agent_stop,
             commands::agent_restart,
+            commands::agent_switch_core,
             commands::agent_submit,
             commands::agent_abort,
             commands::agent_new_session,

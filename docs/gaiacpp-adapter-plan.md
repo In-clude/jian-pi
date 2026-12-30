@@ -214,3 +214,10 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --noc
 2. **整段会话摘要压缩**：只发送 `context` 时 sidecar 的 `historyCompaction=false`，不会生成会话摘要（超窗只丢弃最旧轮次，而宿主下一轮重发全文又把它覆盖，等于没有压缩）。宿主改为把前端 user/assistant 文本按“每个 user 开始一轮、后续 assistant 归入该轮”分组为 `turns` 并带 `turns_complete: true`，同时仍发送空 `context` 数组（sidecar 要求该字段存在）；摘要状态与始终允许授权只保存在 sidecar 进程内会话，不跨重启。
 
 回归与限制：`npm run typecheck`、`npm test`（46 项）、`cargo check`、`cargo test`（49 项，其中 3 个真实验收默认跳过）通过；按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `npm run tauri build -- --no-bundle` 成功生成 `src-tauri/target/release/jian-pi.exe`（33,580,544 字节，SHA-256 `18b950d8d0c2ddf4caee66253c722cd5f7c308aaf7e24cdd152124c50dcf4b10`，已设 Medium 完整性）。用该 release 程序以全新 `%LOCALAPPDATA%\JianPi` 实际启动：窗口显示“就绪 / gaiacpp 核心已就绪 / 审批：手动”，发送“只回复：UI_OK”后界面显示真实回复 `UI_OK`（临时数据目录随后清理）。未覆盖：真实账户限流（只用合成 429）、桌面 UI 审批卡片的点击级端到端复跑（审批事件/卡片映射由前端单测覆盖）、跨应用重启后的摘要/授权恢复。
+
+## 2026-12-30 `/core` 内核切换与重新发布
+
+- 功能：新增 `/core`（`/core pi|gaiacpp|status`）。宿主命令 `agent_switch_core` 保存 `core`、停止旧内核并启动目标内核，前端随后切换界面并恢复各自会话历史；`/core` 在两种内核下都可用。
+- 命令菜单：修复斜杠菜单在 `Composer` 与 `SlashMenu` 两处截断为前 12 条的问题，Pi 模式展示全部 32 条命令；切回 gaiacpp 后按内核过滤，只展示 18 条开放命令，Pi 专属与占位命令隐藏。
+- 验证：`npm run typecheck`、`npm test`（50 项）、`cargo check`、`cargo test`（50 项）通过；`npm run tauri build -- --no-bundle` 成功。开发模式隔离实例与发布版二进制实测 `/core status`、`/core pi`、`/core gaiacpp`：Pi/gaiacpp 内核均进入“就绪”，斜杠菜单分别为 32 / 18 条且方向键可到达最后一条，`config.json` 的 `core` 与子进程随切换正确变化。
+- 发布验证（2026-12-30）：按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功。`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.08 MiB（33,642,776 字节，SHA-256 `c4064b2b2f2b34beada38d87650dfd4b3875814476a7be453920af88ff9ec90c`）；`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.70 MiB（9,127,520 字节，SHA-256 `dfef8901f21dc2d8ee0ffee04dbcaec92e45bb9b9c65ec4d0394cf4496250b3a`）。四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性、无 Zone.Identifier；主程序含 `C:\cargo\registry\src`、不含构建账户 `.cargo` 路径。

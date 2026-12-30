@@ -790,6 +790,44 @@ impl Runtime {
         let _ = self.gaiacpp.stop().await;
         Ok(self.snapshot().await)
     }
+
+    /// `/core`：保存目标内核、停止旧进程并启动新内核。启动失败时配置保留，
+    /// 由调用方把 `startError` 展示给用户；此时可修复环境后重试 `/core`。
+    pub async fn switch_core(self: &Arc<Self>, raw: &str) -> Result<Value, String> {
+        let target = normalize_core_choice(raw)?;
+        let previous = self.config().await.core;
+        let changed = previous != target;
+        if changed {
+            let mut cfg = self.config().await;
+            cfg.core = target.to_string();
+            // replace_config 保存配置，并在 core 变化时停掉旧内核进程。
+            self.replace_config(cfg).await?;
+        }
+        let runtime = Arc::clone(self);
+        let started = runtime.start().await;
+        let mut result = json!({
+            "core": target,
+            "previous": previous,
+            "changed": changed,
+            "started": started.is_ok(),
+        });
+        if let Err(e) = started {
+            result["startError"] = json!(e);
+        }
+        Ok(result)
+    }
+}
+
+fn normalize_core_choice(raw: &str) -> Result<&'static str, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pi" => Ok("pi"),
+        "gaiacpp" => Ok("gaiacpp"),
+        _ => Err(format!(
+            "未知内核 {:?}，只能选择 pi 或 gaiacpp",
+            trimmed
+        )),
+    }
 }
 
 pub(crate) enum LineOutcome {
@@ -973,5 +1011,15 @@ mod tests {
         let (lines, overflow) = read_all(b"ok\n123456789\n", 4, 8).await;
         assert!(overflow);
         assert_eq!(lines, vec![b"ok".to_vec()]);
+    }
+
+    #[test]
+    fn core_choice_accepts_only_pi_and_gaiacpp() {
+        assert_eq!(normalize_core_choice(" pi ").unwrap(), "pi");
+        assert_eq!(normalize_core_choice("GAIACPP").unwrap(), "gaiacpp");
+        for bad in ["", "llama", "gaiacpp2", "pi gaiacpp"] {
+            let err = normalize_core_choice(bad).unwrap_err();
+            assert!(err.contains("pi") && err.contains("gaiacpp"), "{err}");
+        }
     }
 }

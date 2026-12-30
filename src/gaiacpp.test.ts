@@ -8,6 +8,7 @@ vi.mock("./ipc", () => ({
 
 import { applyApprovalMode, handleGaiaEvent, handleRuntimeState } from "./agent";
 import {
+  availableCommands,
   commandSupportedByCore,
   findCommand,
   GAIACPP_COMMANDS,
@@ -291,6 +292,7 @@ describe("gaiacpp command gating", () => {
       "voice",
       "approval",
       "proxy",
+      "core",
     ]) {
       expect(GAIACPP_COMMANDS).toContain(name);
       expect(commandSupportedByCore(name, "gaiacpp")).toBe(true);
@@ -316,5 +318,13 @@ describe("gaiacpp command gating", () => {
       expect(commandSupportedByCore(name, "gaiacpp")).toBe(false);
       expect(unsupportedCoreMessage(name, "gaiacpp")).toContain("gaiacpp 内核不支持");
     }
+  });
+
+  it("exposes /core in both cores with usage in the slash menu", () => {
+    const spec = findCommand("core");
+    expect(spec).toBeDefined();
+    expect(spec?.args).toContain("gaiacpp");
+    expect(availableCommands("gaiacpp").some((c) => c.name === "core")).toBe(true);
+    expect(availableCommands("pi").some((c) => c.name === "core")).toBe(true);
   });
 });

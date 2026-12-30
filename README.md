@@ -20,11 +20,11 @@
 - gaiacpp `web_search`：宿主在 `127.66.66.66` 上启动本地搜索桥，再通过 `GAIA_WEB_SEARCH_URL` / `GAIA_WEB_ALLOWED_HOSTS` 接入（gaiacpp 在连接失败时不会回退到 Tavily/Brave/SearXNG）。检测到 HTTP(S) 代理时，经代理优先转发 DuckDuckGo HTML（1.5 秒/次节流；被 DuckDuckGo 人机验证拦过之后冷却 60 秒起、逐次翻倍，冷却期间不再请求它）；DuckDuckGo 不可用或没配代理时，中文查询先查 360 搜索、英文查询先查 Bing，再互相兜底，并把结果生成 gaiacpp 认识的 DuckDuckGo HTML。返回前会核对结果标题/摘要/URL 是否命中查询词：与查询无关的结果（例如搜天气却返回 Twitch、搜“北京 天气 今天”只返回泛化的北京百科）会被丢弃，所有上游都没有相关结果时返回搜索失败而不是 `status: success` 的垃圾结果；`/proxy` 可查看/设置代理（立即生效）
 - 斜杠命令系统：`/` 菜单只显示当前内核支持的命令（gaiacpp 下隐藏不支持的 Pi/占位命令）、模糊过滤、键盘选择、`/help`
 - Phase 2 语音（DeepSeek 在线 ASR/TTS，只走 DeepSeek，不回退本地/系统 TTS）：麦克风录音（Web Audio 采集，16 kHz 单声道 16-bit PCM WAV，单次 ≤120 秒；检测到说话后静音约 1.5 秒自动停止，8 秒未检测到语音也会停止，点击按键可提前结束）、`/voice on|off` 开关、`/voice auto on|off` 自动朗读、`/voice voice stella|tide` 音色、`/voice test` 在线 TTS → ASR 往返探针、`/voice say <文本>` 朗读测试；助手回复自动朗读（只读正文，跳过思考块，独立 `---` 行之后不读）；圆球四态联动 `idle / listening / thinking / speaking`
-- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
+- 已接入命令：`/help`、`/clear`、`/config`、`/set`、`/doctor`、`/core`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/thinking`、`/new`、`/abort`、`/steer`、`/follow`、`/bash`、`/compact`、`/commands`、`/reload`、`/autostart`、`/key`（掩码输入）、`/voice`、`/pkg`、`/mcp`、`/login`、`/quit`
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
 - 真实网络验收（2026-12-29，官方 v0.28.2）：真实 DeepSeek（`deepseek-flash`）与 OpenCode Go（`deepseek-v4.1-flash`）分别通过 3 项环境变量门控验收——多轮长程与整段会话摘要压缩（第 3 轮触发 `Summarized 2 earlier turns`，压缩后仍能回忆起第一轮编号）、429 限流重试（本地回环代理在真实 provider 链路上注入两次 429 + `Retry-After: 0`，gaiacpp 重试后拿回真实回答）、真实 `file_write` 审批全链路（允许一次 / 拒绝 / 宿主超时 / 显式 auto / 本会话始终允许及后续免审批）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
-- 测试：46 个前端单元测试通过；49 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试；另含 3 个默认跳过的真实网络验收测试，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 后运行）；`cargo check` / `cargo build` 通过
+- 测试：50 个前端单元测试通过；50 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试；另含 3 个默认跳过的真实网络验收测试，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 后运行）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 
@@ -70,6 +70,7 @@ npm run tauri dev
   - gaiacpp 同样复用这份凭据：`/key opencode-go` 后执行 `/provider opencode-go`（或 `/model opencode-go/deepseek-v4.1-flash`）即可使用 OpenCode Go 订阅
   - OpenCode Go 订阅 Key 要选 `opencode-go/...` 下的模型（如 `/model opencode-go/deepseek-v4.1-flash`）；`opencode/...` 是 Zen 按余额计费，余额为空时会报 402
 - `/model`、`/thinking`、`/new`、`/compact`、`/abort`
+- `/core`、`/core pi`、`/core gaiacpp`：查看或切换内核。`/core pi|gaiacpp` 会保存 `core`、停止旧内核并启动目标内核，两边会话历史相互隔离，未完成的运行随旧内核停止；当前已是目标内核时只提示，需要重启请用 `/reload`
 - `/model`、`/thinking` 成功后会写回配置（`agent.defaultProvider` / `agent.defaultModel` / `agent.thinking`），重启应用或 `/new` 时自动重新应用
 - `/new` 会清空当前显示并新建会话，同时沿用已保存的模型与思考等级
 - `/doctor`：查看数据目录、Pi / gaiacpp 路径、当前内核运行状态与配置
@@ -121,7 +122,7 @@ npm run tauri dev
 - `web_search` 走代理：用 `/proxy` 查看/设置，保存到 `webSearch.proxy`。优先级为：`/proxy` 保存的配置（`direct` 强制直连，HTTP(S) URL 为指定代理）→ 空值时自动检测 `JIANPI_WEBSEARCH_PROXY`（URL 或 `direct`/`off`/`none`）→ `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（含小写）→ Windows“Internet 设置”的系统代理（`ProxyEnable` + `ProxyServer`，支持 `https=...;http=...` 按协议列表）。检测到代理时所有出站搜索请求只走该 HTTP(S) 代理（不直连）：先经代理请求 DuckDuckGo HTML（html / lite），被限流或没有相关结果时再经代理查 360（中文优先）或 Bing；没有代理时全部直连：中文查 360、英文查 Bing（不尝试通常不可达的 DuckDuckGo）。只支持 HTTP(S) 代理，不支持 SOCKS；代理 URL 不能内嵌账号密码或带路径。`/proxy` 修改代理会立即更新正在运行的搜索桥，不需要重启 gaiacpp
 - `/proxy [status|auto|direct|<url>]`：查看或设置 gaiacpp `web_search` 的代理。`/proxy`（或 `/proxy status`）显示当前配置、生效代理及搜索桥是否正在使用代理；`/proxy <url>` 设置 HTTP(S) 代理（如 `/proxy 127.0.0.1:7897` 或 `/proxy http://127.0.0.1:7897`），立即生效并持久化；`/proxy direct` 强制直连；`/proxy auto` 恢复自动检测。未运行 gaiacpp 或处于 Pi 内核时只保存配置，待 gaiacpp 启动/重载后生效
 - `baseUrl` 必须以 `/v1` 结尾；`effort` 默认 `high`，通过 `/thinking <level>` 保存并在下一轮生效，也可修改配置显式清空以不传 `reasoning_effort`
-- gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/steer`、`/follow`、`/thinking`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/key`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`、`/voice`；斜杠菜单只列出这些已开放命令，手动输入其余命令仍会提示“gaiacpp 内核不支持”。切回 Pi：在 Pi 模式下 `/set core gaiacpp` 可切换，反向请把 `config.json` 的 `core` 改回 `"pi"` 后重启（v1 旧配置会自动迁移到 gaiacpp 默认值）
+- gaiacpp 模式开放：普通对话、`/new`、`/abort`、`/steer`、`/follow`、`/thinking`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/key`、`/core`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`、`/voice`；斜杠菜单只列出这些已开放命令，手动输入其余命令仍会提示“gaiacpp 内核不支持”。切换内核用 `/core pi|gaiacpp`（`/core` 查看当前内核，两步都可省略参数写法 `/core status`）：宿主停止旧内核、写入 `core` 并启动目标内核；`/reload` 只重启当前内核。旧的 `/set core ...`（仅 Pi 内核可用）+ `/reload` 方式仍然有效；v1 旧配置会自动迁移到 gaiacpp 默认值
 - `/provider`：查看/切换 gaiacpp provider；`/provider opencode-go` 使用 `https://opencode.ai/inference/go/openai/v1` 与默认模型 `deepseek-v4.1-flash`，`/provider opencode-go deepseek-v4-pro` 可指定模型；`/model opencode-go/<id>` 等价于切 provider + 模型（会重启 gaiacpp 并重置上下文）。gaiacpp 不原生支持自定义 header，宿主为 OpenCode（Go / Zen）启动 127.0.0.1 临时代理，转发请求并注入 `x-opencode-session`，不记录 Authorization/Key
 - `/model <id>` 在当前 provider 内发送 `"/model <id>"` 并在成功后写回 `gaiacpp.model`；`/model`（或 `/models`）发送 `"/model"` 列举。中断用 `/abort`；`/steer` / `/follow` 通过 sidecar 对当前 `run_id` 追加消息
 - sidecar 每轮由宿主提交文本上下文（仅 user/assistant 正文，不含思考/工具细节），前端历史恢复后下一轮可继续使用上下文；sidecar 自身 session 只在本次进程生命周期内存在，应用重启会创建新 session
@@ -160,8 +161,8 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --noc
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`、`release/jian-pi.exe`（32.03 MiB，33,581,336 字节，内含 gaiacpp 官方 v0.28.2 单文件二进制，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`、`release/JianPi_0.1.0_x64-setup.exe`（8.69 MiB，9,108,664 字节）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`、`release/jian-pi.exe`（32.08 MiB，33,642,776 字节，内含 gaiacpp 官方 v0.28.2 单文件二进制，需系统 WebView2）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`、`release/JianPi_0.1.0_x64-setup.exe`（8.70 MiB，9,127,520 字节）
 - 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`（均用本地开发证书 `JianPi Local Signing` 签名并设为 Medium 完整性）
 
 ## 代码签名

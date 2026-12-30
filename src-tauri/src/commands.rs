@@ -66,6 +66,11 @@ pub async fn agent_restart(rt: Rt<'_>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+pub async fn agent_switch_core(rt: Rt<'_>, core: String) -> Result<Value, String> {
+    rt.switch_core(&core).await
+}
+
+#[tauri::command]
 pub async fn agent_submit(
     rt: Rt<'_>,
     text: String,

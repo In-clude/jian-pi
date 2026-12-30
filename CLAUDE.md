@@ -31,7 +31,7 @@
 7. **不要读取浏览器 Cookie、密码或自动填充内容**；浏览器能力只操作独立自动化 profile。
 8. **不要加本地/系统 TTS 作为在线语音失败的回退**；语音只走 DeepSeek 在线接口。
 9. **gaiacpp 默认手动审批，自动模式由用户显式开启**：`gaiacpp.approvalMode` 默认 `manual`；始终不传 `--full-access` / `--yolo` / `--dangerously-skip-permissions`。`manual` 模式下 `needs_confirmation` 必须显示真实审批卡片（允许一次 / 拒绝 / 本会话始终允许），不能自动同意，也不能悬空等待 15 分钟（宿主 5 分钟超时后发送 `timeout` 拒绝）；用户通过 `/approval auto` 或标题栏审批标签显式切到 `auto` 后，宿主自动回执 `allow` 并记录 `approval_resolved(reason=auto)`，切回 `manual` 立即恢复逐次审批。
-10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换时停止旧进程并由 `/reload` 启动新内核；gaiacpp 不调用 Pi 的 `get_messages`，前端只持久化显示历史，并在 sidecar 每轮请求中把 user/assistant 文本按完整轮次（`turns` + `turns_complete`）回传以启用整段会话摘要压缩（不含工具/思考/审批细节），同时通过 `working_directory` / `allowed_paths` 下发 workspace 与专用临时目录（sidecar 不读取 `--cwd` / `--allow-dir`）；sidecar session ID 仅在进程内有效，不承诺内部状态跨应用重启。gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
+10. **两种内核不能在同一会话混用**：`core` 只允许 `"pi"` 或 `"gaiacpp"`，切换用 `/core pi|gaiacpp`（宿主停止旧进程、更新配置并启动新内核；`/reload` 只重启当前内核；`/core` 无参数查看当前内核）；gaiacpp 不调用 Pi 的 `get_messages`，前端只持久化显示历史，并在 sidecar 每轮请求中把 user/assistant 文本按完整轮次（`turns` + `turns_complete`）回传以启用整段会话摘要压缩（不含工具/思考/审批细节），同时通过 `working_directory` / `allowed_paths` 下发 workspace 与专用临时目录（sidecar 不读取 `--cwd` / `--allow-dir`）；sidecar session ID 仅在进程内有效，不承诺内部状态跨应用重启。gaiacpp 的模型/provider/workspace/`GAIA_HOME` 使用独立配置与目录，不写入 Pi 的 `agent.*`，`GAIA_HOME` 指向 `<数据目录>/gaiacpp/home`，不污染 `~/.gaia`。
 
 ## 3. 技术栈与目录
 
@@ -163,7 +163,7 @@ Explorer 为标准用户”。Windows 11 新托盘图标默认在 `^` 溢出区�
 - `web_search`：gaiacpp 的 `web_search` 默认只请求 DuckDuckGo HTML，连接失败时不会自动回退；宿主在专用回环地址 `127.66.66.66` 启动本地搜索桥，通过子进程环境 `GAIA_WEB_SEARCH_URL` 与 `GAIA_WEB_ALLOWED_HOSTS` 注入（已有的 ALLOWED_HOSTS 保留）；宿主环境已显式设置非空 `GAIA_WEB_SEARCH_URL` 时不启动搜索桥。搜索桥随 gaiacpp 进程启停。代理优先级：`webSearch.proxy`（由 `/proxy` 设置：空值自动检测、`direct` 强制直连、HTTP(S) URL 指定代理）→ 自动检测时的 `JIANPI_WEBSEARCH_PROXY`（`direct`/`off`/`none` 强制直连）→ `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` → Windows 系统代理；有代理时所有出站搜索只走该 HTTP(S) 代理（先经代理转发 DuckDuckGo HTML，失败再经代理用 Bing），无代理时直连 Bing 并转成 DuckDuckGo HTML；不支持 SOCKS，代理 URL 不能内嵌账号密码或带路径
 - `/proxy`：`/proxy` 或 `/proxy status` 查看当前配置、生效代理及搜索桥状态；`/proxy <url>`（如 `/proxy 127.0.0.1:7897` 或 `/proxy http://127.0.0.1:7897`）设置 HTTP(S) 代理并立即更新运行中的搜索桥（无需重启 gaiacpp）；`/proxy direct` 强制直连；`/proxy auto` 恢复自动检测。gaiacpp 未运行或处于 Pi 内核时只保存配置，待 gaiacpp 启动/重载后生效。对应宿主命令 `websearch_proxy_get` / `websearch_proxy_set`
 - 模型：切换 query `"/model <id>"`，列举 `"/model"`；仅在切换成功的 `final` 后写回 `gaiacpp.model`
-- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/key`、`/voice`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
+- 只开放命令：普通对话、`/new`、`/abort`、`/provider`、`/approval`、`/proxy`、`/model`、`/models`、`/key`、`/voice`、`/core`、`/reload`、`/clear`、`/help`、`/quit`、`/doctor`；其余显示“gaiacpp 内核不支持”
 - 真实 gaiacpp 冒烟不进入默认测试：设置 `JIANPI_GAIACPP_REAL_SMOKE=1`（以及可用二进制和 DeepSeek Key）后运行 `cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_smoke -- --nocapture`
 
 ### 语音（Phase 2，宿主侧能力，两种内核通用）

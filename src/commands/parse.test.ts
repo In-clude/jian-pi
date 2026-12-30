@@ -55,7 +55,11 @@ describe("command registry", () => {
   });
 
   it("returns all commands for empty query", () => {
-    expect(filterCommands("").length).toBeGreaterThan(10);
+    const list = filterCommands("", "pi");
+    expect(list.map((c) => c.name)).toEqual(availableCommands("pi").map((c) => c.name));
+    for (const name of ["model", "models", "thinking", "new", "abort", "reload", "quit", "bash"]) {
+      expect(list.some((c) => c.name === name)).toBe(true);
+    }
   });
 
   it("only offers commands supported by gaiacpp", () => {

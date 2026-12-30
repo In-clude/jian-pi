@@ -1071,11 +1071,10 @@ export async function submitUserText(text: string, mode?: string): Promise<void>
 }
 
 /**
- * `/reload` 用：重启后重新读取当前内核。内核切换时清空旧内核界面，
+ * 重启或切换内核后，按配置里的 core 同步界面。内核变化时清空旧内核界面，
  * 避免把两个内核的会话混在同一个对话里；gaiacpp 恢复前端自己保存的历史。
  */
-export async function restartCore(): Promise<{ core: CoreName; changed: boolean }> {
-  await call("agent_restart");
+async function syncCoreFromConfig(): Promise<{ core: CoreName; changed: boolean }> {
   const boot = asRecord(await call<unknown>("get_bootstrap_state"));
   applyApprovalMode(asRecord(asRecord(boot?.config)?.gaiacpp)?.approvalMode);
   const next = coreFrom(boot?.core);
@@ -1100,6 +1099,29 @@ export async function restartCore(): Promise<{ core: CoreName; changed: boolean 
     }
   }
   return { core: next, changed: true };
+}
+
+/** `/reload` 用：重启后重新读取当前内核。 */
+export async function restartCore(): Promise<{ core: CoreName; changed: boolean }> {
+  await call("agent_restart");
+  return syncCoreFromConfig();
+}
+
+/**
+ * `/core` 用：由宿主保存 core、停止旧内核并启动目标内核，再同步界面。
+ * 目标内核启动失败时 core 配置仍然保留，startError 交给命令层展示。
+ */
+export async function switchCore(
+  core: CoreName,
+): Promise<{ core: CoreName; changed: boolean; startError?: string }> {
+  const data = asRecord(await call<unknown>("agent_switch_core", { core }));
+  const applied = await syncCoreFromConfig();
+  const startError = str(data?.startError).trim();
+  return {
+    core: applied.core,
+    changed: data?.changed === true || applied.changed,
+    startError: startError || undefined,
+  };
 }
 
 export async function loadDynamicCommands(): Promise<void> {
