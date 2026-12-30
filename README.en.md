@@ -89,7 +89,7 @@ When auto-speak is enabled, JianPi reads only the assistant's body text before a
 
 ## gaiacpp (default core)
 
-gaiacpp is an [amd/gaia](https://github.com/amd/gaia)-derived C++17 agent core. JianPi embeds the official amd/gaia v0.28.2 Windows x64 release binary (`src-tauri/resources/gaiacpp.exe`, MIT). It is a statically linked single executable with no bundled DLLs. On first use it is extracted to `<data dir>/runtime/gaiacpp/<managedVersion>/` and marked Medium integrity; legacy runtime DLLs left by older locally patched builds are removed from that directory. Hashes, source provenance, and licenses are documented in [`src-tauri/resources/README.md`](src-tauri/resources/README.md).
+gaiacpp is [amd/gaia](https://github.com/amd/gaia)'s C++17 agent core. JianPi embeds the official amd/gaia v0.28.2 Windows x64 release binary (`src-tauri/resources/gaiacpp.exe`, MIT). It is a statically linked single executable with no bundled DLLs. On first use it is extracted to `<data dir>/runtime/gaiacpp/<managedVersion>/` and marked Medium integrity; legacy runtime DLLs left by older locally patched builds are removed from that directory. Hashes, source provenance, and licenses are documented in [`src-tauri/resources/README.md`](src-tauri/resources/README.md).
 
 Binary lookup order is `gaiacpp.binary` → `JIANPI_GAIACPP_BIN` → the managed path above → `PATH`. Before launch, the host checks `--version` against `gaiacpp.managedVersion`. If you override the binary, make sure it is compatible with the version and sidecar contract expected by the host.
 
@@ -102,7 +102,7 @@ gaiacpp --host 127.0.0.1 --port <free port> --cwd <workspace> --base-url <.../v1
 
 `--effort <word>` is added when `gaiacpp.effort` is non-empty (default `high`); set it to an empty string to omit the flag. The provider key is injected only through the child environment as `GAIA_API_KEY`, and a fresh random bearer token is supplied through `GAIA_GAIA_SIDECAR_TOKEN` and kept in memory. The host also sets `GAIA_HOME=<data dir>/gaiacpp/home`, `GAIA_RESEND_REASONING=1`, and `GAIA_REASONING_BUDGET=32768`, and points `TEMP`, `TMP`, and `TMPDIR` at `<data dir>/gaiacpp/tmp`. The host never passes `--full-access`, `--yolo`, or `--dangerously-skip-permissions`; tools remain limited to the workspace and the dedicated temporary directory. The sidecar API client uses fixed loopback endpoints and refuses redirects.
 
-The local patch makes the sidecar honor `--native-tools always` and `GAIA_RESEND_REASONING=1`: tool definitions are sent as native tools, and `reasoning_content` is included on subsequent native-tool turns. The workspace is `gaiacpp.workspace` when set, otherwise `<data dir>/workspace`. `baseUrl` must end in `/v1`.
+The official v0.28.2 sidecar already honors `--native-tools always` and `GAIA_RESEND_REASONING=1`: tool definitions are sent as native tools, and `reasoning_content` is included on subsequent native-tool turns. JianPi uses the official binary without local patches. The workspace is `gaiacpp.workspace` when set, otherwise `<data dir>/workspace`. `baseUrl` must end in `/v1`.
 
 ### Approvals
 
@@ -127,7 +127,7 @@ The built-in provider presets are:
 
 ### Sessions and context
 
-Each `/new` creates a new gaiacpp session ID. Sidecar session state is valid only for the lifetime of that process. For every turn, the host sends the user and assistant text from the persisted, displayed history as context; reasoning, tool details, and approval records are not included, and tool calls and results are not replayed. After an application restart, the persisted text history lets a new gaiacpp session continue the conversation, but the sidecar's internal state does not survive the restart.
+Each `/new` creates a new gaiacpp session ID. Sidecar session state is valid only for the lifetime of that process. For every turn, the host sends only the user and assistant text from the persisted display history, grouped into complete turns (`turns` + `turns_complete: true` with an empty `context` array) so gaiacpp can summarize older turns; reasoning, tool details, and approval records are not included, and tool calls and results are not replayed. After an application restart, the persisted display history lets a new gaiacpp session continue the conversation, but the sidecar's internal state does not survive the restart. Only this one display history is stored; there is no multi-session index.
 
 ### Search bridge and proxy
 
@@ -307,7 +307,7 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 
 - `src/` — Preact frontend: single chat UI, slash-command registry and parsing, voice recording/playback, markdown rendering.
 - `src-tauri/src/` — Rust host: Tauri commands, configuration, Pi RPC subprocess, gaiacpp HTTP+SSE sidecar integration, search bridge and proxy, voice client, secrets, tray, autostart, and release support.
-- `src-tauri/resources/` — bundled `gaiacpp.exe`, its runtime DLLs, licenses, hashes, and provenance notes.
+- `src-tauri/resources/` — bundled single-file `gaiacpp.exe` (no runtime DLLs), licenses, hashes, and provenance notes.
 - `docs/` — design and acceptance notes (including [`gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)) and screenshots.
 - `scripts/` — Tauri wrapper, release script, signing scripts, and local certificate helper.
 

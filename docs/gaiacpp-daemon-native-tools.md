@@ -184,7 +184,7 @@ if (opts_.nativeToolCalls.has_value()) {
 ## 7. 对简 Pi 的落地影响
 
 1. 上游合并发版后，用修复版本重新编译/嵌入 `src-tauri/resources/gaiacpp.exe`；
-2. 更新 `gaiacpp.managedVersion`、内置二进制哈希校验、`README.md` / `CLAUDE.md` 中关于 sidecar 参数的说明（目前文档写成 `--native-tools always` 在 sidecar 生效，与上游 v0.28.0 行为不符，应先标注）；
+2. 更新 `gaiacpp.managedVersion`、内置二进制哈希校验、`README.md` / `CLAUDE.md` 中关于 sidecar 参数的说明（这是提出方案时的历史待办：当时文档写成 `--native-tools always` 在 sidecar 生效，与上游 v0.28.0 行为不符；官方 v0.28.2 已支持，相关文档已同步更新）；
 3. 回归：
    - `npm run typecheck`、`npm test`、`cargo check/test`；
    - Tauri release 无打包构建（含 `RUSTFLAGS` 路径重映射）；

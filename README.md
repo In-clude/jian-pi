@@ -148,7 +148,7 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --noc
 ## 目录
 
 - `src/`：Preact 前端（单对话框）
-- `src-tauri/`：Rust 宿主、Pi RPC / gaiacpp stdio 客户端、配置、托盘
+- `src-tauri/`：Rust 宿主、Pi RPC / gaiacpp HTTP+SSE sidecar 客户端、配置、托盘
 - `agent-seed/`：后续能力层种子（尚未接入）
 - `docs/`：后续文档
 

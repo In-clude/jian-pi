@@ -2,11 +2,12 @@
 
 状态：**2026-12-29 更新：默认内核 gaiacpp 已切换为 amd/gaia 官方 v0.28.2 release 的单文件二进制（不再内置本地补丁版）；宿主直启 loopback HTTP+SSE sidecar，API contract 2.27；真实 DeepSeek / OpenCode Go 多轮长程、摘要压缩、429 重试与审批全链路验收已通过（见文末）。**
 
-目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
-`gaiacpp` 作为可选内核并完成验证，保留 Pi RPC 路径作为可选内核。当前按用户要求已将
-gaiacpp 设为默认内核并内置 v0.28.0 二进制。
+当前实现：gaiacpp 已设为默认内核，内置官方 v0.28.2 单文件二进制；宿主直接启动 loopback HTTP+SSE sidecar，不依赖外部 GAIA daemon。本文按时间记录接入过程，下文带日期的 v0.28.0、`--stdio` 与本地补丁内容均为历史记录，不代表当前实现；当前行为以顶部状态和 [README](../README.md) 为准。
 
-## Sidecar 实施方案与现状（2026-12-22）
+目标：为简 Pi 增加 [amd/gaia](https://github.com/amd/gaia) 的 C++17 agent core
+`gaiacpp` 并完成验证，保留 Pi RPC 路径作为可选内核。
+
+## Sidecar 实施方案（2026-12-22，v0.28.0 阶段）
 
 用户选择由简 Pi 宿主直接启动 sidecar，不依赖外部 GAIA daemon；继续使用独立 `<root>/gaiacpp/home`、`workspace` 与临时目录。内置 gaiacpp v0.28.0 实测 API contract `2.27`。
 
@@ -28,7 +29,7 @@ gaiacpp 设为默认内核并内置 v0.28.0 二进制。
 - 内置 v0.28.0 sidecar `/health`、版本、单轮 query SSE 已实测；gaiacpp 专项 12 项、Rust 全量 41 项、前端 44 项均已通过。Tauri release 构建仍待本轮最终复核。
 - 真实 DeepSeek/OpenCode 长程、多轮压缩、真实限流重试与真实审批验收仍未完成。
 
-## 基线与依据
+## 基线与依据（2026-12-17，v0.28.0 阶段）
 
 - 上游：`amd/gaia`，MIT。`gaiacpp` 是 GAIA 的 C++ 原生 agent，不是只提供 loop 的库。
 - 固定基线：`v0.28.0`（2026-12-10）的 `gaiacpp-windows-x64.exe`；升级版本前重新核对线协议。
