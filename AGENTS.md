@@ -11,7 +11,8 @@
 
 - **双内核，都可选但都不可修改**：默认是 `gaiacpp`（amd/gaia 的 C++17 agent core，由宿主启动 loopback HTTP+SSE sidecar，
   内置 v0.28.2 Windows 二进制并嵌入主程序）；Pi（`@earendil-works/pi-coding-agent`，RPC 子进程）保留为可选内核。
-  两者只通过线协议接入，不 fork/patch 上游源码
+  两者只通过线协议接入；简 Pi 运行时不 fork/patch 上游源码。上游 gaiacpp 的分析、修改和 PR 在独立的被忽略工作树
+  `.upstream/gaia` 中进行（见 `docs/upstream-gaiacpp.md`），不随简 Pi 提交，也不进入简 Pi 构建与发布链路
 - **Tauri 2 + Preact** 提供单窗口界面
 - 体积尽量小、可后台运行、可维护其他 Agent
 - 前端只有对话窗口，所有功能通过斜杠命令进入

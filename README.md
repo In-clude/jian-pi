@@ -64,6 +64,13 @@ npm run tauri dev
 
 正常从桌面/开始菜单启动时不需要这些环境变量。
 
+### 上游 gaiacpp 源码工作树（仅开发/提 PR 用）
+
+需要分析或修改 gaiacpp 源码、向 amd/gaia 提交补丁时，使用被 Git 忽略的独立 fork 克隆
+`.upstream/gaia`（`origin` 指向 `In-clude/gaia`，`upstream` 指向 `amd/gaia`，已配置只含构建所需
+目录的 sparse checkout）。它不属于简 Pi 的发布源码，简 Pi 仍只接入官方 release 二进制。
+初始化、稀疏目录范围、拉取上游和推送 PR 的步骤见 [`docs/upstream-gaiacpp.md`](docs/upstream-gaiacpp.md)。
+
 ## 快捷键与常用命令
 
 - `/`：命令菜单；`↑/↓` 选择，`Enter` 执行/补全，`Esc` 关闭
