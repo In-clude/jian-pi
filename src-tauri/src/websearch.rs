@@ -26,6 +26,11 @@ const BING_FALLBACK_SEARCH_URL: &str = "https://www.bing.com/search";
 const DUCKDUCKGO_HTML_URL: &str = "https://html.duckduckgo.com/html/";
 const DUCKDUCKGO_LITE_URL: &str = "https://lite.duckduckgo.com/lite/";
 const SO360_SEARCH_URL: &str = "https://www.so.com/s";
+/// DeepSeek 的网页搜索接口（`POST /v1/tools/search`）：与对话模型同一把 DeepSeek Key，
+/// 返回结构化 JSON（title/url/snippet/summary），按成功请求计费。
+const DEEPSEEK_SEARCH_URL: &str = "https://api.deepseek.com/v1/tools/search";
+const DEEPSEEK_KEY_ENV: &str = "DEEPSEEK_API_KEY";
+const DEEPSEEK_KEY_SECRET: &str = "provider/deepseek";
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const MAX_RESULTS: usize = 10;
@@ -42,6 +47,8 @@ struct Upstreams {
     duckduckgo: Vec<String>,
     /// 360 搜索（so.com）：DuckDuckGo 被限流时中文查询的兜底。
     so360: Vec<String>,
+    /// DeepSeek 搜索接口（需 DeepSeek Key；有 Key 时最先尝试）。
+    deepseek: Vec<String>,
 }
 
 #[derive(Default)]
@@ -135,6 +142,7 @@ impl SearchBridge {
                     DUCKDUCKGO_LITE_URL.to_string(),
                 ],
                 so360: vec![SO360_SEARCH_URL.to_string()],
+                deepseek: vec![DEEPSEEK_SEARCH_URL.to_string()],
             },
             resolved.url,
         )
@@ -170,6 +178,7 @@ impl SearchBridge {
                 bing: endpoints,
                 duckduckgo: Vec::new(),
                 so360: Vec::new(),
+                deepseek: Vec::new(),
             },
             None,
         )
@@ -533,6 +542,19 @@ async fn search_html(
     let client = proxy_client.unwrap_or(direct);
     let mut failures: Vec<String> = Vec::new();
 
+    // DeepSeek 的独立搜索接口（与对话模型同一把 DeepSeek Key）：有 Key 时最先用它 ——
+    // 结果已按相关度排好，不受 DuckDuckGo 人机验证影响。没有 Key、请求失败或没有结果时，
+    // 继续走下面免 Key 的链路。
+    if !upstreams.deepseek.is_empty() {
+        if let Some(key) = deepseek_api_key() {
+            match search_deepseek(client, &upstreams.deepseek, &key, query).await {
+                Ok(hits) if !hits.is_empty() => return Ok(render_search_html(&hits)),
+                Ok(_) => failures.push("DeepSeek 搜索没有返回结果".to_string()),
+                Err(e) => failures.push(format!("DeepSeek 搜索失败：{e}")),
+            }
+        }
+    }
+
     // DuckDuckGo 仍是配置了代理时的首选（直连在部分网络不可达）；节流和冷却只作用于它。
     if proxy_client.is_some() && !upstreams.duckduckgo.is_empty() {
         if is_ddg_cooling_down(gate) {
@@ -791,6 +813,119 @@ async fn search(
     } else {
         Err(last_error)
     }
+}
+
+/// DeepSeek Key：与对话模型 / 语音共用，先看 Windows 凭据管理器，再看环境变量。
+fn deepseek_api_key() -> Option<String> {
+    if let Ok(key) = crate::secrets::get(DEEPSEEK_KEY_SECRET) {
+        let key = key.trim().to_string();
+        if !key.is_empty() {
+            return Some(key);
+        }
+    }
+    if let Ok(key) = std::env::var(DEEPSEEK_KEY_ENV) {
+        let key = key.trim().to_string();
+        if !key.is_empty() {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// DeepSeek `POST /v1/tools/search` 的响应解析：`results[]` 的 title/url/snippet
+/// （snippet 为空时用长摘要 summary），缺 url 或 title 的条目丢弃。
+fn parse_deepseek_results(payload: &serde_json::Value) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let Some(items) = payload.get("results").and_then(|value| value.as_array()) else {
+        return hits;
+    };
+    for item in items {
+        let url = item
+            .get("url")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let title = item
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if url.is_empty() || title.is_empty() {
+            continue;
+        }
+        let snippet = ["snippet", "summary"]
+            .iter()
+            .filter_map(|key| item.get(*key).and_then(|value| value.as_str()))
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .unwrap_or("")
+            .to_string();
+        hits.push(SearchHit { title, url, snippet });
+        if hits.len() >= MAX_RESULTS {
+            break;
+        }
+    }
+    hits
+}
+
+async fn search_deepseek(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    key: &str,
+    query: &str,
+) -> Result<Vec<SearchHit>, String> {
+    let mut last_error = "没有可用的 DeepSeek 搜索端点".to_string();
+    let body = serde_json::json!({ "query": query, "count": MAX_RESULTS }).to_string();
+    for endpoint in endpoints {
+        let response = client
+            .post(endpoint)
+            .bearer_auth(key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(e) => {
+                last_error = format!("无法请求 {endpoint}：{}", describe_error(&e));
+                continue;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let detail: String = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect();
+            last_error = format!("{endpoint} 返回 HTTP {status}：{detail}");
+            continue;
+        }
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                last_error = format!("读取 {endpoint} 响应失败：{}", describe_error(&e));
+                continue;
+            }
+        };
+        let payload: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(payload) => payload,
+            Err(e) => {
+                last_error = format!("{endpoint} 返回的不是 JSON：{e}");
+                continue;
+            }
+        };
+        let hits = parse_deepseek_results(&payload);
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        last_error = format!("{endpoint} 没有返回搜索结果");
+    }
+    Err(last_error)
 }
 
 fn is_cjk_char(c: char) -> bool {
@@ -1572,6 +1707,7 @@ mod tests {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
                 so360: Vec::new(),
+                deepseek: Vec::new(),
             },
             Some(format!("http://{proxy_addr}")),
         )
@@ -1673,6 +1809,7 @@ mod tests {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
                 so360: vec!["http://so.invalid/s".to_string()],
+                deepseek: Vec::new(),
             },
             Some(format!("http://{proxy_addr}")),
         )
@@ -1730,6 +1867,7 @@ mod tests {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
                 so360: Vec::new(),
+                deepseek: Vec::new(),
             },
             None,
         )
@@ -2048,6 +2186,7 @@ mod tests {
                 bing: Vec::new(),
                 duckduckgo: vec!["http://ddg.invalid/html/".to_string()],
                 so360: Vec::new(),
+                deepseek: Vec::new(),
             },
             Some(format!("http://{proxy_addr}")),
         )
@@ -2069,6 +2208,133 @@ mod tests {
             .map(|u| u.starts_with("http"))
             .unwrap_or(false));
         proxy_task.abort();
+    }
+
+    const DEEPSEEK_FIXTURE: &str = r#"
+{
+  "type": "text",
+  "results": [
+    {"rerank_score": 2.4, "title": "DeepSeek V4 发布", "url": "https://example.com/news", "snippet": "DeepSeek 发布了 V4 模型。", "summary": "长摘要"},
+    {"rerank_score": 1.8, "title": "只用摘要的结果", "url": "https://example.com/summary", "snippet": "", "summary": "长摘要作为备选。"},
+    {"title": "缺 URL 的结果", "url": "", "snippet": "丢弃"},
+    {"title": "", "url": "https://example.com/no-title", "snippet": "丢弃"}
+  ]
+}"#;
+
+    #[test]
+    fn parses_deepseek_search_results() {
+        let payload: serde_json::Value = serde_json::from_str(DEEPSEEK_FIXTURE).unwrap();
+        let hits = parse_deepseek_results(&payload);
+        assert_eq!(hits.len(), 2, "hits: {hits:?}");
+        assert_eq!(hits[0].title, "DeepSeek V4 发布");
+        assert_eq!(hits[0].url, "https://example.com/news");
+        assert_eq!(hits[0].snippet, "DeepSeek 发布了 V4 模型。");
+        assert_eq!(hits[1].url, "https://example.com/summary");
+        assert_eq!(hits[1].snippet, "长摘要作为备选。");
+    }
+
+    async fn mock_deepseek() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok((method, target, headers, body)) =
+                        read_http_request(&mut stream).await
+                    else {
+                        return;
+                    };
+                    assert_eq!(method, "POST");
+                    assert_eq!(target, "/v1/tools/search");
+                    let auth = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default();
+                    assert_eq!(auth, "Bearer test-deepseek-key");
+                    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(payload["query"], "deepseek web search");
+                    assert_eq!(payload["count"], MAX_RESULTS);
+                    let body = DEEPSEEK_FIXTURE.trim();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1/tools/search"), task)
+    }
+
+    #[tokio::test]
+    async fn search_deepseek_posts_json_and_parses_results() {
+        let (endpoint, mock) = mock_deepseek().await;
+        let client = reqwest::Client::builder().build().unwrap();
+        let hits = search_deepseek(
+            &client,
+            &[endpoint],
+            "test-deepseek-key",
+            "deepseek web search",
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "DeepSeek V4 发布");
+        assert_eq!(hits[1].url, "https://example.com/summary");
+        mock.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_prefers_deepseek_search_when_a_key_is_set() {
+        let (endpoint, mock) = mock_deepseek().await;
+        let bridge = SearchBridge::start_with_config(
+            Upstreams {
+                deepseek: vec![endpoint],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        std::env::set_var(DEEPSEEK_KEY_ENV, "test-deepseek-key");
+        let base = bridge.base_url.clone();
+        let host_port = base
+            .strip_prefix("http://")
+            .expect("base URL should use http")
+            .trim_end_matches("/html/")
+            .to_string();
+        let mut stream = TcpStream::connect(&host_port).await.unwrap();
+        let body = "q=deepseek+web+search&b=";
+        let request = format!(
+            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        std::env::remove_var(DEEPSEEK_KEY_ENV);
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
+        assert!(
+            text.contains("href=\"https://example.com/news\""),
+            "response was {text}"
+        );
+        assert!(
+            text.contains("DeepSeek V4 发布"),
+            "response was {text}"
+        );
+        assert!(
+            text.contains("DeepSeek 发布了 V4 模型。"),
+            "response was {text}"
+        );
+        mock.abort();
     }
 
 }
