@@ -46,7 +46,22 @@ export interface ApprovalBlock {
   reason?: string;
 }
 
-export type Block = TextBlock | ThinkingBlockData | ThinkingProgressBlock | ToolBlock | ApprovalBlock;
+export type Block = TextBlock | ThinkingBlockData | ThinkingProgressBlock | ToolBlock | ApprovalBlock | ImageBlock;
+
+/** 用户消息里的一张图片（粘贴或拖入）；data 为 base64（不含 data: 前缀）。 */
+export interface ImageAttachment {
+  name: string;
+  mimeType: string;
+  data: string;
+  dataUrl: string;
+}
+
+export interface ImageBlock {
+  kind: "image";
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
 
 export type CoreName = "pi" | "gaiacpp";
 

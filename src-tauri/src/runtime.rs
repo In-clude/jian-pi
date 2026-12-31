@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,16 @@ pub struct PiLocation {
     pub prefix_args: Vec<String>,
     pub display: String,
     pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ImageInput {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(default)]
+    pub data: String,
 }
 
 struct Inner {
@@ -522,32 +532,47 @@ impl Runtime {
         text: &str,
         mode: Option<&str>,
         context: &[Value],
+        images: &[ImageInput],
     ) -> Result<Value, String> {
         if self.is_gaiacpp().await {
             let gaia = Arc::clone(&self.gaiacpp);
-            return gaia.submit_with_context(text, mode, context).await;
+            return gaia.submit_with_context_images(text, mode, context, images).await;
         }
         let busy = {
             let inner = self.inner.lock().await;
             matches!(inner.state, RuntimeState::Busy)
         };
+        let image_values: Vec<Value> = images
+            .iter()
+            .filter(|image| !image.data.trim().is_empty())
+            .map(|image| {
+                json!({
+                    "type": "image",
+                    "data": image.data.trim(),
+                    "mimeType": if image.mime_type.trim().is_empty() { "image/png" } else { image.mime_type.trim() },
+                })
+            })
+            .collect();
         match mode {
             Some("steer") => {
-                self.command(
-                    json!({"type":"steer","message":text}),
-                    Duration::from_secs(30),
-                )
-                .await
+                let mut cmd = json!({"type":"steer","message":text});
+                if !image_values.is_empty() {
+                    cmd["images"] = json!(image_values);
+                }
+                self.command(cmd, Duration::from_secs(30)).await
             }
             Some("follow") => {
-                self.command(
-                    json!({"type":"follow_up","message":text}),
-                    Duration::from_secs(30),
-                )
-                .await
+                let mut cmd = json!({"type":"follow_up","message":text});
+                if !image_values.is_empty() {
+                    cmd["images"] = json!(image_values);
+                }
+                self.command(cmd, Duration::from_secs(30)).await
             }
             _ => {
                 let mut cmd = json!({"type":"prompt","message":text});
+                if !image_values.is_empty() {
+                    cmd["images"] = json!(image_values);
+                }
                 if busy {
                     cmd["streamingBehavior"] = Value::String("steer".into());
                 }
@@ -750,6 +775,40 @@ impl Runtime {
         .await
     }
 
+    /// Pi 内核：直接发一条 Pi RPC 命令（给 /resume、/session、/name、/export 等内置命令用）。
+    pub async fn pi_rpc(&self, cmd: Value) -> Result<Value, String> {
+        if self.is_gaiacpp().await {
+            return Err("gaiacpp 内核不支持 Pi RPC 命令".into());
+        }
+        self.command(cmd, Duration::from_secs(60)).await
+    }
+
+    /// 列出 Pi 的会话文件（`<root>/sessions` 下的 .jsonl），解析 id、名称、时间与工作目录。
+    pub async fn pi_sessions(&self) -> Result<Value, String> {
+        let dir = self.root.join("sessions");
+        let mut pending = vec![dir];
+        let mut sessions: Vec<(u128, Value)> = Vec::new();
+        while let Some(current) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let (modified, value) = describe_pi_session(&path);
+                sessions.push((modified, value));
+            }
+        }
+        sessions.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(json!({ "sessions": sessions.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
+    }
+
     pub async fn bash(&self, command: &str) -> Result<Value, String> {
         if self.is_gaiacpp().await {
             return Err("gaiacpp 内核不支持 /bash 命令；请改用普通对话让 gaiacpp 调用工具".into());
@@ -880,6 +939,57 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     } else {
         Ok(LineOutcome::Line)
     }
+}
+
+/// 读一个 Pi 会话文件：返回（修改时间毫秒，{path,id,name,cwd,timestamp}）。
+/// 只扫一遍文件：首行是会话头，后面找最近的 session_info（/name 写入的名称）。
+fn describe_pi_session(path: &Path) -> (u128, Value) {
+    use std::io::BufRead;
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let (mut id, mut cwd, mut timestamp, mut name) =
+        (String::new(), String::new(), String::new(), String::new());
+    if let Ok(file) = std::fs::File::open(path) {
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match value.get("type").and_then(|v| v.as_str()) {
+                Some("session") => {
+                    id = value.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    cwd = value.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    timestamp = value
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                Some("session_info") => {
+                    if let Some(named) = value.get("name").and_then(|v| v.as_str()) {
+                        if !named.trim().is_empty() {
+                            name = named.trim().to_string();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (
+        modified,
+        json!({
+            "path": path.display().to_string(),
+            "id": id,
+            "name": name,
+            "cwd": cwd,
+            "timestamp": timestamp,
+            "modified": modified,
+        }),
+    )
 }
 
 pub async fn locate(cfg: &AppConfig, root: &Path) -> Result<PiLocation, String> {
@@ -1021,5 +1131,29 @@ mod tests {
             let err = normalize_core_choice(bad).unwrap_err();
             assert!(err.contains("pi") && err.contains("gaiacpp"), "{err}");
         }
+    }
+
+    #[test]
+    fn describe_pi_session_reads_header_and_latest_name() {
+        let dir = std::env::temp_dir().join(format!("jianpi-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("2026-12-31_abc.jsonl");
+        std::fs::write(
+            &file,
+            concat!(
+                "{\"type\":\"session\",\"version\":3,\"id\":\"abc-123\",\"timestamp\":\"2026-12-31T01:02:03.000Z\",\"cwd\":\"C:\\\\work\"}\n",
+                "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+                "{\"type\":\"session_info\",\"id\":\"s1\",\"name\":\"旧名字\"}\n",
+                "{\"type\":\"session_info\",\"id\":\"s2\",\"name\":\"Debug session\"}\n"
+            ),
+        )
+        .unwrap();
+        let (_, value) = describe_pi_session(&file);
+        assert_eq!(value["id"], "abc-123");
+        assert_eq!(value["name"], "Debug session");
+        assert_eq!(value["cwd"], "C:\\work");
+        assert_eq!(value["timestamp"], "2026-12-31T01:02:03.000Z");
+        assert!(value["modified"].as_u64().unwrap_or(0) > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

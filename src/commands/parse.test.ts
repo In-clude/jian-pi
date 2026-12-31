@@ -76,4 +76,25 @@ describe("command registry", () => {
     expect(filterCommands("模型", "gaiacpp").some((c) => c.name === "model")).toBe(true);
     expect(filterCommands("模型", "gaiacpp").some((c) => c.name === "compact")).toBe(false);
   });
+
+  it("lists Pi built-in commands for the pi core and hides them for gaiacpp", () => {
+    const piBuiltins = [
+      "resume",
+      "name",
+      "session",
+      "tree",
+      "fork",
+      "clone",
+      "export",
+      "copy",
+      "hotkeys",
+      "changelog",
+    ];
+    const pi = availableCommands("pi").map((c) => c.name);
+    const gaiacpp = availableCommands("gaiacpp").map((c) => c.name);
+    for (const name of piBuiltins) {
+      expect(pi).toContain(name);
+      expect(gaiacpp).not.toContain(name);
+    }
+  });
 });

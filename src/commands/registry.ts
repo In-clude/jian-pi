@@ -128,6 +128,30 @@ const phase1Commands: CommandSpec[] = [
   { name: "autostart", summary: "开机自启开关", args: "[on|off]", source: "app" },
 ];
 
+/**
+ * Pi 内置（终端）命令里简 Pi 没有单独实现的那些。列在这里是为了让 Pi 内核下 `/` 菜单完整
+ * 显示 Pi 支持的命令；gaiacpp 内核按 GAIACPP_COMMANDS 白名单过滤，不会显示它们。
+ */
+const piBuiltinCommands: CommandSpec[] = [
+  { name: "settings", summary: "Pi 设置", source: "pi" },
+  { name: "scoped-models", summary: "配置交互模式轮换的模型", source: "pi" },
+  { name: "logout", summary: "移除 provider 登录", args: "<provider>", source: "pi" },
+  { name: "llama", summary: "管理 llama.cpp 路由模型", source: "pi" },
+  { name: "name", summary: "设置或查看当前会话名称", args: "[name]", source: "pi" },
+  { name: "session", summary: "显示当前会话信息与统计", source: "pi" },
+  { name: "tree", summary: "查看会话树", source: "pi" },
+  { name: "fork", summary: "从较早的用户消息分叉新会话", args: "[序号]", source: "pi" },
+  { name: "clone", summary: "复制当前会话来分叉", source: "pi" },
+  { name: "import", summary: "导入 JSONL 会话", args: "<path>", source: "pi" },
+  { name: "copy", summary: "复制最后一条助手回复", source: "pi" },
+  { name: "export", summary: "导出会话（HTML/JSONL）", args: "[path]", source: "pi" },
+  { name: "share", summary: "上传会话并获取分享链接", source: "pi" },
+  { name: "bug", summary: "生成私有 bug 报告", args: "[描述]", source: "pi" },
+  { name: "trust", summary: "保存当前项目的信任决定", source: "pi" },
+  { name: "hotkeys", summary: "查看快捷键", source: "pi" },
+  { name: "changelog", summary: "查看更新日志", source: "pi" },
+];
+
 /** gaiacpp --stdio 首版开放的仅这些命令；其余必须明确提示不支持，不能转成 prompt。 */
 export const GAIACPP_COMMANDS: readonly string[] = [
   "help",
@@ -163,7 +187,7 @@ export function unsupportedCoreMessage(name: string, core: CoreName): string {
 }
 
 export function allCommands(): CommandSpec[] {
-  return [...appCommands, ...phase1Commands];
+  return [...appCommands, ...phase1Commands, ...piBuiltinCommands];
 }
 
 export function availableCommands(core: CoreName): CommandSpec[] {

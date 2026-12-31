@@ -84,6 +84,17 @@ export function MessageView({
               />
             );
           }
+          if (block.kind === "image") {
+            return (
+              <img
+                key={`image-${i}`}
+                class="attached-image"
+                src={block.dataUrl}
+                alt={block.name || "粘贴的图片"}
+                title={block.name || undefined}
+              />
+            );
+          }
           const open = expandedTool[block.id] ?? false;
           return (
             <div key={block.id} class={`tool ${block.state}`}>

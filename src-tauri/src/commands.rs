@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 
 use crate::config::{self, AppConfig};
-use crate::runtime::{locate, Runtime};
+use crate::runtime::{locate, ImageInput, Runtime};
 use crate::secrets;
 
 type Rt<'a> = State<'a, Arc<Runtime>>;
@@ -76,8 +76,15 @@ pub async fn agent_submit(
     text: String,
     mode: Option<String>,
     context: Option<Vec<Value>>,
+    images: Option<Vec<ImageInput>>,
 ) -> Result<Value, String> {
-    rt.submit(&text, mode.as_deref(), context.as_deref().unwrap_or(&[])).await
+    rt.submit(
+        &text,
+        mode.as_deref(),
+        context.as_deref().unwrap_or(&[]),
+        images.as_deref().unwrap_or(&[]),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -122,6 +129,16 @@ pub async fn agent_set_thinking(rt: Rt<'_>, level: String) -> Result<Value, Stri
 #[tauri::command]
 pub async fn agent_get_commands(rt: Rt<'_>) -> Result<Value, String> {
     rt.get_commands().await
+}
+
+#[tauri::command]
+pub async fn pi_rpc(rt: Rt<'_>, cmd: Value) -> Result<Value, String> {
+    rt.pi_rpc(cmd).await
+}
+
+#[tauri::command]
+pub async fn pi_sessions(rt: Rt<'_>) -> Result<Value, String> {
+    rt.pi_sessions().await
 }
 
 #[tauri::command]

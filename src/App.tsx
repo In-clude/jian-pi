@@ -14,6 +14,7 @@ import {
   disposeAgent,
   submitUserText,
   loadDynamicCommands,
+  reloadPiConversation,
   respondApproval,
   restartCore,
   setApprovalMode,
@@ -41,7 +42,7 @@ import {
   stopSpeaking,
 } from "./voice";
 import { call, isTauri } from "./ipc";
-import type { ApprovalDecision, CoreName } from "./types";
+import type { ApprovalDecision, CoreName, ImageAttachment } from "./types";
 import { ChatHeader } from "./components/ChatHeader";
 import { Composer } from "./components/Composer";
 import { KeyPrompt } from "./components/KeyPrompt";
@@ -808,8 +809,143 @@ export function App() {
         return;
       }
       case "tools":
-      case "resume":
-        appendSystem(`/${cmd.name} 尚未接入（Phase 1 后续 / 对应阶段）。`, "提示");
+        appendSystem("/tools 尚未接入（Phase 1 后续）。", "提示");
+        return;
+      case "resume": {
+        const data = rec(await call<unknown>("pi_sessions"));
+        const sessions = arr(data?.sessions)
+          .map((item) => rec(item))
+          .filter((item): item is Json => item !== null);
+        if (sessions.length === 0) {
+          appendSystem("没有可恢复的 Pi 会话。", "会话");
+          return;
+        }
+        const wanted = args.trim();
+        if (!wanted) {
+          const lines = sessions.slice(0, 20).map((item, index) => {
+            const label = text(item.name) || "(未命名)";
+            const when = new Date(Number(item.modified) || 0).toLocaleString();
+            return `${index + 1}. ${label} · ${text(item.id).slice(0, 8)} · ${when} · ${text(item.cwd)}`;
+          });
+          appendSystem(
+            `共 ${sessions.length} 个会话；用 /resume <序号或 id 前缀> 切换：\n${lines.join("\n")}`,
+            "会话列表",
+          );
+          return;
+        }
+        let target: Json | undefined;
+        if (/^\d+$/.test(wanted)) target = sessions[Number(wanted) - 1];
+        else
+          target = sessions.find(
+            (item) => text(item.id).startsWith(wanted) || text(item.path) === wanted,
+          );
+        if (!target) {
+          appendSystem(`没有找到会话「${wanted}」。用 /resume 查看列表。`, "会话");
+          return;
+        }
+        await call("pi_rpc", {
+          cmd: { type: "switch_session", sessionPath: text(target.path) },
+        });
+        await reloadPiConversation();
+        appendSystem(
+          `已切换到会话 ${text(target.name) || text(target.id).slice(0, 8)}。`,
+          "会话",
+        );
+        return;
+      }
+      case "session": {
+        const state = rec(await call<unknown>("pi_rpc", { cmd: { type: "get_state" } }));
+        const stats = rec(await call<unknown>("pi_rpc", { cmd: { type: "get_session_stats" } }));
+        appendSystem(
+          [pretty(state), stats ? pretty(stats) : ""].filter(Boolean).join("\n\n"),
+          "会话信息",
+        );
+        return;
+      }
+      case "name": {
+        if (!args.trim()) {
+          const state = rec(await call<unknown>("pi_rpc", { cmd: { type: "get_state" } }));
+          appendSystem(`当前会话名称：${text(state?.sessionName) || "(未命名)"}`, "会话名称");
+          return;
+        }
+        await call("pi_rpc", { cmd: { type: "set_session_name", name: args.trim() } });
+        appendSystem(`会话名称已设为「${args.trim()}」。`, "会话名称");
+        return;
+      }
+      case "export": {
+        const rpc: Record<string, unknown> = { type: "export_html" };
+        if (args.trim()) rpc.outputPath = args.trim();
+        const res = await call<unknown>("pi_rpc", { cmd: rpc });
+        appendSystem(truncate(pretty(res)), "导出会话");
+        return;
+      }
+      case "copy": {
+        const res = rec(
+          await call<unknown>("pi_rpc", { cmd: { type: "get_last_assistant_text" } }),
+        );
+        const last = text(res?.text);
+        if (!last) {
+          appendSystem("还没有可复制的助手回复。", "复制");
+          return;
+        }
+        await navigator.clipboard.writeText(last);
+        appendSystem("已复制最后一条助手回复。", "复制");
+        return;
+      }
+      case "clone": {
+        const res = await call<unknown>("pi_rpc", { cmd: { type: "clone" } });
+        await reloadPiConversation();
+        appendSystem(truncate(pretty(res)), "克隆会话");
+        return;
+      }
+      case "fork": {
+        const res = rec(
+          await call<unknown>("pi_rpc", { cmd: { type: "get_fork_messages" } }),
+        );
+        const forkable = arr(res?.messages)
+          .map((item) => rec(item))
+          .filter((item): item is Json => item !== null);
+        if (!args.trim()) {
+          if (forkable.length === 0) {
+            appendSystem("当前会话里没有可用于分叉的用户消息。", "分叉");
+            return;
+          }
+          const lines = forkable.map((item, index) => `${index + 1}. ${text(item.text).slice(0, 80)}`);
+          appendSystem(`用 /fork <序号> 从对应消息分叉：\n${lines.join("\n")}`, "分叉会话");
+          return;
+        }
+        const index = Number(args.trim());
+        const chosen = Number.isFinite(index) ? forkable[index - 1] : undefined;
+        if (!chosen) {
+          appendSystem("序号无效；先用 /fork 查看可选的用户消息。", "分叉");
+          return;
+        }
+        const out = await call<unknown>("pi_rpc", {
+          cmd: { type: "fork", entryId: text(chosen.entryId) },
+        });
+        await reloadPiConversation();
+        appendSystem(truncate(pretty(out)), "分叉会话");
+        return;
+      }
+      case "tree": {
+        const res = rec(await call<unknown>("pi_rpc", { cmd: { type: "get_tree" } }));
+        appendSystem(truncate(JSON.stringify(res?.tree ?? null, null, 2)), "会话树");
+        return;
+      }
+      case "settings":
+      case "scoped-models":
+      case "logout":
+      case "llama":
+      case "import":
+      case "share":
+      case "bug":
+      case "trust":
+      case "hotkeys":
+      case "changelog":
+        appendSystem(
+          `/${cmd.name} 是 Pi 终端里的交互命令，简 Pi 尚未接入对应界面；可以在 Pi 终端或命令行里使用。`,
+          "提示",
+        );
         return;
       default:
         if (cmd.run) {
@@ -820,7 +956,7 @@ export function App() {
     }
   }
 
-  async function submit(raw: string): Promise<void> {
+  async function submit(raw: string, images: ImageAttachment[] = []): Promise<void> {
     stopSpeaking();
     const parsed = parseSlashCommand(raw);
     if (!parsed) {
@@ -828,7 +964,7 @@ export function App() {
         appendSystem("无法解析这条命令。输入 /help 查看可用命令。", "命令");
         return;
       }
-      await submitUserText(raw);
+      await submitUserText(raw, undefined, images);
       return;
     }
 
@@ -892,7 +1028,7 @@ export function App() {
         onToggleThinking={toggleThinking}
         onApprovalDecision={decideApproval}
       />
-      <Composer onSubmit={(v) => void submit(v)} onMic={() => void toggleMic()} />
+      <Composer onSubmit={(v, images) => void submit(v, images)} onMic={() => void toggleMic()} />
       <KeyPrompt />
     </div>
   );

@@ -24,6 +24,7 @@ import type {
   Block,
   ChatMessage,
   CoreName,
+  ImageAttachment,
   RuntimeState,
 } from "./types";
 
@@ -643,6 +644,14 @@ function contentToBlocks(content: unknown): Block[] {
           collapsed: true,
         });
       }
+    } else if (type === "image" && typeof rec.data === "string" && rec.data) {
+      const mimeType = str(rec.mimeType, "image/png");
+      blocks.push({
+        kind: "image",
+        name: str(rec.name, "图片"),
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${rec.data}`,
+      });
     } else if (type === "toolCall") {
       blocks.push({
         kind: "tool",
@@ -1053,18 +1062,27 @@ export async function initAgent(): Promise<void> {
   }
 }
 
-export async function submitUserText(text: string, mode?: string): Promise<void> {
-  if (!text.trim()) return;
+export async function submitUserText(
+  text: string,
+  mode?: string,
+  images: ImageAttachment[] = [],
+): Promise<void> {
+  if (!text.trim() && images.length === 0) return;
   if (!isTauri()) {
-    appendUser(text);
+    appendUser(text, images);
     appendSystem("浏览器预览模式：内核未连接。", "简 Pi");
     return;
   }
-  appendUser(text);
+  appendUser(text, images);
   stopSpeaking();
   try {
     const context = activeCore.value === "gaiacpp" ? gaiacppTextContext(true) : undefined;
-    await call("agent_submit", { text, mode, context });
+    const payload = images.map((image) => ({
+      name: image.name,
+      mimeType: image.mimeType,
+      data: image.data,
+    }));
+    await call("agent_submit", { text, mode, context, images: payload.length > 0 ? payload : undefined });
   } catch (e) {
     appendSystem(String(e), "发送失败");
   }
@@ -1150,6 +1168,14 @@ export async function loadDynamicCommands(): Promise<void> {
 
 export async function runPiCommand(command: string): Promise<unknown> {
   return call(command);
+}
+
+/** /resume、/fork、/clone 等切换/重建了 Pi 会话后，清空界面并重新载入当前会话消息。 */
+export async function reloadPiConversation(): Promise<void> {
+  if (!isTauri() || activeCore.value === "gaiacpp") return;
+  clearMessages();
+  const history = await call<unknown>("agent_get_messages");
+  hydrateMessages(history);
 }
 
 export function disposeAgent(): void {

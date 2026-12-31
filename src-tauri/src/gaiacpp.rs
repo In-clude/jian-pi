@@ -1234,14 +1234,78 @@ impl GaiaCppRuntime {
         mode: Option<&str>,
         context: &[Value],
     ) -> Result<Value, String> {
-        if text.trim().is_empty() {
+        self.submit_with_context_images(text, mode, context, &[]).await
+    }
+
+    /// 带图片的提交：`images` 来自输入框粘贴的图片（base64）。
+    pub async fn submit_with_context_images(
+        self: &Arc<Self>,
+        text: &str,
+        mode: Option<&str>,
+        context: &[Value],
+        images: &[crate::runtime::ImageInput],
+    ) -> Result<Value, String> {
+        if text.trim().is_empty() && images.iter().all(|image| image.data.trim().is_empty()) {
             return Err("消息不能为空".into());
         }
         if matches!(mode, Some("steer") | Some("follow")) {
             return self.followup(text).await;
         }
-        let kind = classify_query(text);
-        self.submit_with_kind(text, kind, context).await
+        let text = self.with_attached_images(text, images)?;
+        let kind = classify_query(&text);
+        self.submit_with_kind(&text, kind, context).await
+    }
+
+    /// gaiacpp sidecar 的 query 接口不接受内联图片：把粘贴的图片存进专用临时目录
+    /// （每轮都在 allowed_paths 里），并把文件路径写进消息，模型可用 analyze_image 工具查看。
+    fn with_attached_images(
+        &self,
+        text: &str,
+        images: &[crate::runtime::ImageInput],
+    ) -> Result<String, String> {
+        if images.is_empty() {
+            return Ok(text.to_string());
+        }
+        let dir = self.root.join("gaiacpp").join("tmp").join("attachments");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("无法创建图片目录（{}）：{e}", dir.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let mut lines = Vec::new();
+        for (index, image) in images.iter().enumerate() {
+            let data = image.data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            let bytes = crate::voice::decode_base64(data).map_err(|_| "图片数据编码无效".to_string())?;
+            let ext = match image.mime_type.trim() {
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/gif" => "gif",
+                "image/webp" => "webp",
+                "image/bmp" => "bmp",
+                _ => "png",
+            };
+            let path = dir.join(format!("pasted-{stamp}-{}.{ext}", index + 1));
+            std::fs::write(&path, &bytes)
+                .map_err(|e| format!("无法保存图片（{}）：{e}", path.display()))?;
+            lines.push(path.display().to_string());
+        }
+        if lines.is_empty() {
+            return Ok(text.to_string());
+        }
+        let mut out = text.trim_end().to_string();
+        out.push_str(&format!(
+            "\n\n[用户附了 {} 张图片，请先用 analyze_image 工具读取，再回答：\n{}\n]",
+            lines.len(),
+            lines
+                .iter()
+                .map(|path| format!("- {path}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+        Ok(out)
     }
 
     pub async fn set_model(self: &Arc<Self>, model_id: &str) -> Result<Value, String> {
@@ -2362,6 +2426,35 @@ if (scenario === "no_ready") {
             stop_grace: Duration::from_millis(300),
             max_line_bytes: 1024,
         }
+    }
+
+    #[test]
+    fn attached_images_are_saved_under_scratch_and_noted_in_the_query() {
+        let dir = temp_dir("attach-images");
+        let cleanup = Cleanup(dir.clone());
+        let cfg = Arc::new(RwLock::new(AppConfig::default()));
+        let (rt, _rx) = GaiaCppRuntime::new_for_test(dir.clone(), cfg, small_limits(), None);
+        let image = crate::runtime::ImageInput {
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            data: "aGVsbG8=".into(), // "hello"
+        };
+        let text = rt
+            .with_attached_images("看看这张图", &[image])
+            .expect("attach images");
+        assert!(text.starts_with("看看这张图"));
+        assert!(text.contains("analyze_image"), "note missing: {text}");
+        let attachments = dir.join("gaiacpp").join("tmp").join("attachments");
+        let files: Vec<PathBuf> = fs::read_dir(&attachments)
+            .expect("attachments dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].extension().and_then(|ext| ext.to_str()), Some("png"));
+        assert_eq!(fs::read(&files[0]).expect("saved image"), b"hello");
+        assert!(text.contains(&files[0].display().to_string()));
+        drop(cleanup);
     }
 
     async fn wait_event(

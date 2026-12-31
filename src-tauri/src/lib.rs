@@ -260,6 +260,8 @@ pub fn run() {    std::panic::set_hook(Box::new(|info| {
             commands::agent_get_models,
             commands::agent_set_thinking,
             commands::agent_get_commands,
+            commands::pi_rpc,
+            commands::pi_sessions,
             commands::agent_bash,
             commands::agent_ui_send,
             commands::agent_tool_decision,

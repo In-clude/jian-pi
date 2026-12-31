@@ -1,5 +1,5 @@
 import { computed, signal } from "@preact/signals";
-import type { ApprovalMode, ChatMessage, CoreName, OrbState, RuntimeState } from "./types";
+import type { ApprovalMode, ChatMessage, CoreName, ImageAttachment, OrbState, RuntimeState } from "./types";
 
 let seq = 0;
 
@@ -54,12 +54,20 @@ export function appendSystem(text: string, title?: string): void {
   });
 }
 
-export function appendUser(text: string): void {
+export function appendUser(text: string, images: ImageAttachment[] = []): void {
   appendMessage({
     id: nextId("u"),
     role: "user",
     ts: Date.now(),
-    blocks: [{ kind: "text", text }],
+    blocks: [
+      ...images.map((image) => ({
+        kind: "image" as const,
+        name: image.name,
+        mimeType: image.mimeType,
+        dataUrl: image.dataUrl,
+      })),
+      { kind: "text", text },
+    ],
   });
 }
 
