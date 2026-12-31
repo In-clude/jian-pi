@@ -517,7 +517,17 @@ async fn handle_connection(
         return;
     };
     let active_proxy = proxy_client.read().ok().and_then(|guard| guard.clone());
-    match search_html(&direct, active_proxy.as_ref(), &upstreams, &gate, &query).await {
+    let deepseek_key = deepseek_api_key();
+    match search_html(
+        &direct,
+        active_proxy.as_ref(),
+        &upstreams,
+        &gate,
+        deepseek_key.as_deref(),
+        &query,
+    )
+    .await
+    {
         Ok(html) => {
             let _ = write_response(&mut stream, 200, "OK", &html).await;
         }
@@ -537,6 +547,7 @@ async fn search_html(
     proxy_client: Option<&reqwest::Client>,
     upstreams: &Upstreams,
     gate: &SearchGate,
+    deepseek_key: Option<&str>,
     query: &str,
 ) -> Result<String, String> {
     let client = proxy_client.unwrap_or(direct);
@@ -546,8 +557,8 @@ async fn search_html(
     // 结果已按相关度排好，不受 DuckDuckGo 人机验证影响。没有 Key、请求失败或没有结果时，
     // 继续走下面免 Key 的链路。
     if !upstreams.deepseek.is_empty() {
-        if let Some(key) = deepseek_api_key() {
-            match search_deepseek(client, &upstreams.deepseek, &key, query).await {
+        if let Some(key) = deepseek_key {
+            match search_deepseek(client, &upstreams.deepseek, key, query).await {
                 Ok(hits) if !hits.is_empty() => return Ok(render_search_html(&hits)),
                 Ok(_) => failures.push("DeepSeek 搜索没有返回结果".to_string()),
                 Err(e) => failures.push(format!("DeepSeek 搜索失败：{e}")),
@@ -2291,37 +2302,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_prefers_deepseek_search_when_a_key_is_set() {
+    async fn search_html_prefers_deepseek_when_a_key_is_supplied() {
         let (endpoint, mock) = mock_deepseek().await;
-        let bridge = SearchBridge::start_with_config(
-            Upstreams {
-                deepseek: vec![endpoint],
-                ..Default::default()
-            },
+        let client = reqwest::Client::builder().build().unwrap();
+        let upstreams = Upstreams {
+            deepseek: vec![endpoint],
+            ..Default::default()
+        };
+        let gate = SearchGate::default();
+        let text = search_html(
+            &client,
             None,
+            &upstreams,
+            &gate,
+            Some("test-deepseek-key"),
+            "deepseek web search",
         )
         .await
         .unwrap();
-        std::env::set_var(DEEPSEEK_KEY_ENV, "test-deepseek-key");
-        let base = bridge.base_url.clone();
-        let host_port = base
-            .strip_prefix("http://")
-            .expect("base URL should use http")
-            .trim_end_matches("/html/")
-            .to_string();
-        let mut stream = TcpStream::connect(&host_port).await.unwrap();
-        let body = "q=deepseek+web+search&b=";
-        let request = format!(
-            "POST /html/ HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        stream.flush().await.unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-        std::env::remove_var(DEEPSEEK_KEY_ENV);
-        let text = String::from_utf8_lossy(&response);
-        assert!(text.starts_with("HTTP/1.1 200 OK"), "response was {text}");
         assert!(
             text.contains("href=\"https://example.com/news\""),
             "response was {text}"
