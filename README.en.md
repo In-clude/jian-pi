@@ -24,7 +24,7 @@ The repository's code is licensed under the [MIT License](LICENSE). Bundled thir
 
 ## Quick start
 
-1. Run `release\jian-pi.exe` or install `release\JianPi_0.1.0_x64-setup.exe`. The provided builds target Windows x64 and require the WebView2 Runtime. The prebuilt files in `release/` are signed with a local development certificate; see [Code signing](#code-signing).
+1. Run `release\jian-pi.exe` or install `release\JianPi_0.2.0_x64-setup.exe`. The provided builds target Windows x64 and require the WebView2 Runtime. The prebuilt files in `release/` are signed with a local development certificate; see [Code signing](#code-signing).
 2. In the chat composer, enter `/key deepseek` and paste a DeepSeek API key into the masked prompt. The default gaiacpp core uses DeepSeek and the `deepseek-flash` model. After setting an OpenCode Go key, `/provider opencode-go` selects that provider.
 3. Send a message. Type `/` to open the command menu; use `↑` / `↓` to select, `Enter` to complete or run, and `Esc` to close it.
 4. Optionally enter `/voice on` to enable microphone input and automatic reply read-aloud.
@@ -302,8 +302,8 @@ The local certificate (`CN=JianPi Local Signing`) is self-signed; its private ke
 
 ### Build artifacts
 
-- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.08 MiB (33,642,776 bytes), including the official gaiacpp v0.28.2 single-file binary. Microsoft Edge WebView2 Runtime is still required.
-- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe` and `release/JianPi_0.1.0_x64-setup.exe` — 8.70 MiB (9,127,520 bytes).
+- Standalone executable: `src-tauri/target/release/jian-pi.exe` and `release/jian-pi.exe` — 32.29 MiB (33,859,864 bytes), including the official gaiacpp v0.28.2 single-file binary. Microsoft Edge WebView2 Runtime is still required.
+- Installer: `src-tauri/target/release/bundle/nsis/JianPi_0.2.0_x64-setup.exe` and `release/JianPi_0.2.0_x64-setup.exe` — 8.74 MiB (9,160,984 bytes).
 - The copies in `release/` are signed with the local development certificate `JianPi Local Signing` and set to Medium integrity.
 
 ## Repository layout

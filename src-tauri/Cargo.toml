@@ -1,6 +1,6 @@
 [package]
 name = "jian-pi"
-version = "0.1.0"
+version = "0.2.0"
 description = "JianPi - a minimal Pi-powered desktop agent"
 authors = ["JianPi"]
 edition = "2021"

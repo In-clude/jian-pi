@@ -26,7 +26,7 @@
 - 托盘图标（原生 Win32 Shell_NotifyIcon）+ 关窗隐藏 + 单实例 + 开机自启（默认关，`/autostart on` 开启）
 - 密钥存 Windows 凭据管理器，启动时注入 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `GEMINI_API_KEY` / `OPENCODE_API_KEY`
 - 真实网络验收（2026-12-29，官方 v0.28.2）：真实 DeepSeek（`deepseek-flash`）与 OpenCode Go（`deepseek-v4.1-flash`）分别通过 3 项环境变量门控验收——多轮长程与整段会话摘要压缩（第 3 轮触发 `Summarized 2 earlier turns`，压缩后仍能回忆起第一轮编号）、429 限流重试（本地回环代理在真实 provider 链路上注入两次 429 + `Retry-After: 0`，gaiacpp 重试后拿回真实回答）、真实 `file_write` 审批全链路（允许一次 / 拒绝 / 宿主超时 / 显式 auto / 本会话始终允许及后续免审批）。详见 [`docs/gaiacpp-adapter-plan.md`](docs/gaiacpp-adapter-plan.md)
-- 测试：50 个前端单元测试通过；50 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试；另含 3 个默认跳过的真实网络验收测试，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 后运行）；`cargo check` / `cargo build` 通过
+- 测试：51 个前端单元测试通过；55 个 Rust 单元 / 假子进程集成测试通过（含 5 个语音配置 / 本地 mock 接口测试与 17 个 `web_search` 搜索桥测试；另含 3 个默认跳过的真实网络验收测试，设置 `JIANPI_GAIACPP_REAL_ACCEPTANCE=1` 后运行）；`cargo check` / `cargo build` 通过
 
 ## 未完成（按计划）
 
@@ -170,9 +170,9 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --noc
 
 ## 构建产物
 
-- 发布程序：`src-tauri/target/release/jian-pi.exe`、`release/jian-pi.exe`（32.08 MiB，33,642,776 字节，内含 gaiacpp 官方 v0.28.2 单文件二进制，需系统 WebView2）
-- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.1.0_x64-setup.exe`、`release/JianPi_0.1.0_x64-setup.exe`（8.70 MiB，9,127,520 字节）
-- 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.1.0_x64-setup.exe`（均用本地开发证书 `JianPi Local Signing` 签名并设为 Medium 完整性）
+- 发布程序：`src-tauri/target/release/jian-pi.exe`、`release/jian-pi.exe`（32.29 MiB，33,859,864 字节，内含 gaiacpp 官方 v0.28.2 单文件二进制，需系统 WebView2）
+- 安装包：`src-tauri/target/release/bundle/nsis/JianPi_0.2.0_x64-setup.exe`、`release/JianPi_0.2.0_x64-setup.exe`（8.74 MiB，9,160,984 字节）
+- 仓库内副本：`release/jian-pi.exe`、`release/JianPi_0.2.0_x64-setup.exe`（均用本地开发证书 `JianPi Local Signing` 签名并设为 Medium 完整性）
 
 ## 代码签名
 

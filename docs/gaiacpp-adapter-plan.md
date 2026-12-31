@@ -221,3 +221,11 @@ cargo test --manifest-path src-tauri/Cargo.toml real_gaiacpp_acceptance -- --noc
 - 命令菜单：修复斜杠菜单在 `Composer` 与 `SlashMenu` 两处截断为前 12 条的问题，Pi 模式展示全部 32 条命令；切回 gaiacpp 后按内核过滤，只展示 18 条开放命令，Pi 专属与占位命令隐藏。
 - 验证：`npm run typecheck`、`npm test`（50 项）、`cargo check`、`cargo test`（50 项）通过；`npm run tauri build -- --no-bundle` 成功。开发模式隔离实例与发布版二进制实测 `/core status`、`/core pi`、`/core gaiacpp`：Pi/gaiacpp 内核均进入“就绪”，斜杠菜单分别为 32 / 18 条且方向键可到达最后一条，`config.json` 的 `core` 与子进程随切换正确变化。
 - 发布验证（2026-12-30）：按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功。`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.08 MiB（33,642,776 字节，SHA-256 `c4064b2b2f2b34beada38d87650dfd4b3875814476a7be453920af88ff9ec90c`）；`release/JianPi_0.1.0_x64-setup.exe` 与 target NSIS 包 8.70 MiB（9,127,520 字节，SHA-256 `dfef8901f21dc2d8ee0ffee04dbcaec92e45bb9b9c65ec4d0394cf4496250b3a`）。四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性、无 Zone.Identifier；主程序含 `C:\cargo\registry\src`、不含构建账户 `.cargo` 路径。
+
+## 2026-12-31 v0.2.0 发布
+
+- 版本范围：自 `v0.1.0` 以来 12 个提交——内置 gaiacpp 切换为 amd/gaia 官方 v0.28.2 单文件二进制并移除随附 OpenSSL/zlib DLL；`web_search` 有 DeepSeek Key 时优先走 DeepSeek 搜索 API；新增 `/core` 双内核切换与按内核过滤的斜杠命令菜单；输入框支持粘贴图片；Pi 内核补齐内置命令菜单；修正思考动画并同步文档。
+- 测试：`npm run typecheck` 通过；`npm test` 51 项通过；`cargo test --manifest-path src-tauri/Cargo.toml` 55 项通过（测试进程受工作区 Low 完整性影响时，把 `TEMP/TMP` 指向工作区内可写的 `target/test-tmp` 后运行）。
+- 发布验证（2026-12-31）：按 `RUSTFLAGS=--remap-path-prefix=<user>\.cargo=C:\cargo` 执行 `cargo clean --release` 后 `npm run release` 成功。`release/jian-pi.exe` 与 `src-tauri/target/release/jian-pi.exe` 32.29 MiB（33,859,864 字节，SHA-256 `cb35ea6a7064f86ff60f9010bedcd133b7cdb1c34f16c2a025bcff646925a5fe`）；`release/JianPi_0.2.0_x64-setup.exe` 与 target NSIS 包 8.74 MiB（9,160,984 字节，SHA-256 `d11f4875cb8454ee7d97feaac79f11338b46448728a3d279f2fc47ca2225d041`）。四份产物 Authenticode 均为 `Valid`（本地开发证书 `CN=JianPi Local Signing`）、Medium 完整性、无 Zone.Identifier；主程序含 `C:\cargo\registry\src`、不含构建账户 `.cargo` 路径。
+- 发布版冒烟：使用隔离数据目录（全新 v4 `config.json`，手动审批、关闭自启）实际启动 `release/jian-pi.exe`，进程存活，成功解压内置 `gaiacpp.exe` 并输出 `gaiacpp 0.28.2`，sidecar 以仅回环 `--host 127.0.0.1 --port <随机端口>`、`--native-tools always --effort high` 启动；测试后进程与临时目录已清理。
+- 远程发布：<https://github.com/In-clude/jian-pi/releases/tag/v0.2.0>。
